@@ -161,11 +161,13 @@ Setup-state audit: installation replies do not synchronize session state; stale 
 
 The configuration model catalog exposes supported thinking levels using the same capability rules as the runtime. Web2 can save model and thinking depth together through the existing settings API; new or changed unsupported selections fail before persistence. A full settings form can retain an unchanged preference previously preserved by a model-only save. See [configuration API](docs/configuration-api.md).
 
-对话内搜索配置采用两步流程，读取／保存失败保留输入并提供重试，保存后显式同步和继续；9108 搜索页统一服务商选择、折叠高级参数，留空 Key 保持已有凭据。电脑操作引导只在任务请求时出现，Web2 和 9108 均可从输入框“…”菜单唤醒「电脑和浏览器操作」，不常驻独立按钮；就绪后只保留简短继续提示，成功发送后消失。9108 发送失败保留草稿、附件和原任务继续入口，稍后处理的电脑操作任务可从菜单重新打开。见[搜索配置流程](docs/web-search-setup.md)。
+In chat, [search setup](docs/web-search-setup.md) takes two steps. If loading or saving fails, you can retry without losing your input. After saving, sync the settings and choose whether to resume the task. In the standalone WebUI (port 9108), select a search provider and expand the advanced options as needed. Leave the API key blank to keep the saved key for that provider.
 
-电脑操作设置展开即检查环境，显示动态进度和结果；9108 System 面板打开或打开期间重连均自动检查。主机设置与历史消息只读状态分离，仍可检查和修复，继续任务保持原有发送限制。自动检查不安装、不启用、不请求系统授权；请求发送失败立即解除等待并提供重试。
+Web2 and the standalone WebUI show the Computer Use setup guide when a task needs it. You can also open the guide or return to a deferred task from the **…** menu in the message box under computer and browser controls. Once setup is complete, a short prompt lets you resume the task. It disappears when the message is sent. If sending fails, the standalone WebUI keeps your draft, attachments, and the option to resume.
 
-Web2 与 9108 的电脑操作引导在检查通过后统一显示三个绿色勾，已完成步骤不再保留蓝色的当前步骤样式。
+Opening Computer Use settings starts an environment check and shows its progress and results. The standalone WebUI also runs the check when you open the **System** panel or reconnect while it is open. You can check and repair the host even when viewing a read-only conversation. Resuming a task still requires permission to send messages. Automatic checks never install software, enable controls, or request system permissions. If the check request fails to send, you can retry immediately.
+
+When all three steps pass, both interfaces show three green check marks and remove the blue highlight from the completed steps.
 
 ### Agent long-term memory
 
