@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>HogAgent Web UI</title>
-  <link rel="stylesheet" href="/styles.css?v=20260912">
+  <link rel="stylesheet" href="/styles.css?v=session-groups">
 </head>
 <body>
   <div class="app">
@@ -14,8 +14,8 @@
         <div class="logo">
           <img src="/logo.png" alt="HogAgent" class="logo-icon">
           <div class="logo-text-group">
-            <div class="logo-title"><span class="logo-text">HogAgent</span><span class="app-version">v1.2.6</span></div>
-            <span class="logo-subtitle" data-i18n="logo.subtitle">Financial Research Agent</span>
+            <div class="logo-title"><span class="logo-text">HogAgent</span><span class="app-version">v1.2.8</span></div>
+            <span class="logo-subtitle" data-i18n="logo.subtitle">General-purpose AI Agent</span>
           </div>
         </div>
         <button class="sidebar-collapse-btn" id="sidebar-collapse-btn" title="Collapse sidebar" data-i18n-title="nav.collapse" aria-controls="sidebar" aria-expanded="true">
@@ -33,7 +33,10 @@
         <!-- Chat Panel -->
         <div class="panel active" data-panel="chat">
           <div class="panel-section">
-            <div class="section-title" data-i18n="chat.sessionList">Session List</div>
+            <div class="group-header">
+              <div class="section-title" data-i18n="chat.sessionList">Session List</div>
+              <button class="group-action" type="button" id="create-group" data-i18n="groups.create">+ New group</button>
+            </div>
             <ul class="session-list" id="session-list">
               <li class="session-item active" data-session="current">
                 <span class="session-name" data-i18n="chat.currentSession">Current Session</span>
@@ -195,7 +198,28 @@
         </div>
       </div>
 
+      <div id="automation-interactions" aria-live="polite"></div>
       <div class="input-area">
+        <section id="search-setup-guide" class="search-task-card" hidden aria-label="网络搜索设置引导">
+          <button type="button" id="search-setup-toggle" class="search-task-header" aria-expanded="true"><span aria-hidden="true">⌕</span><strong>为当前任务开启网络搜索</strong><span id="search-setup-badge">待设置</span><span id="search-setup-chevron" aria-hidden="true">⌃</span></button>
+          <div id="search-setup-body">
+            <p id="search-setup-message" role="status"></p>
+            <div class="search-task-actions">
+              <button type="button" class="btn btn-ghost" id="search-setup-later">稍后处理</button>
+              <button type="button" class="btn btn-ghost" id="search-setup-sync" hidden>同步会话</button>
+              <button type="button" class="btn btn-primary" id="search-setup-open">设置网络搜索</button>
+              <button type="button" class="btn btn-primary" id="search-setup-continue" hidden>继续原任务</button>
+            </div>
+          </div>
+        </section>
+        <div id="automation-runtime" class="setting-hint" role="status"></div>
+        <section id="automation-guide" class="automation-payment" hidden aria-label="电脑操作启用引导">
+          <p id="automation-guide-message"></p>
+          <button type="button" class="btn btn-primary" id="automation-guide-open">查看启用与授权步骤</button>
+          <button type="button" class="btn btn-ghost" id="automation-continue" hidden>继续原任务</button>
+          <button type="button" class="btn btn-ghost" id="automation-sync" hidden>同步会话状态</button>
+          <button type="button" class="btn btn-ghost" id="automation-later">稍后处理</button>
+        </section>
         <div class="input-toolbar">
           <label class="mode-label" for="mode-selector" data-i18n="chat.mode">Mode:</label>
           <select class="mode-selector" id="mode-selector" aria-describedby="mode-hint">
@@ -217,6 +241,10 @@
             </div></details>
             <input type="file" id="media-input" multiple hidden accept=".jpg,.jpeg,.png,.webp,.mp4,.mov">
             <input type="file" id="file-input" multiple style="display:none">
+            <details class="composer-more-menu" id="composer-more-menu">
+              <summary class="btn btn-ghost btn-icon" aria-label="更多对话设置" title="更多对话设置"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></summary>
+              <div><button type="button" class="btn btn-ghost" id="automation-open"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="14" rx="2"/><path d="M12 17v4m-4 0h8"/></svg>电脑和浏览器操作<span aria-hidden="true">›</span></button></div>
+            </details>
             <div class="slash-autocomplete" id="slash-autocomplete"></div>
             <!-- Tools/Skills button + floating menu -->
             <div class="skill-dropdown" id="skill-dropdown">
@@ -247,7 +275,7 @@
   <div class="modal-overlay" id="settings-modal">
     <div class="modal">
       <div class="modal-header">
-        <div class="settings-heading"><h2 data-i18n="settings.title">Settings</h2><span class="app-version">HogAgent v1.2.6</span></div>
+        <div class="settings-heading"><h2 data-i18n="settings.title">Settings</h2><span class="app-version">HogAgent v1.2.8</span></div>
         <button class="btn btn-icon" id="close-settings">✕</button>
       </div>
       <div class="settings-tabs">
@@ -385,28 +413,9 @@
 
         <!-- Tab: Search Config -->
         <div class="settings-tab-panel" data-tab="search">
-          <div class="setting-group">
-            <label for="active-search-provider-select" data-i18n="search.activeProvider">Active Search Provider</label>
-            <select id="active-search-provider-select">
-              <optgroup label="International Providers" data-i18n-label="search.intlProviders">
-                <option value="brave">Brave Search</option>
-                <option value="you">You.com</option>
-                <option value="tavily">Tavily</option>
-                <option value="serpapi">SerpAPI</option>
-                <option value="bing">Bing Search</option>
-                <option value="google">Google Custom Search</option>
-                <option value="custom" data-i18n="settings.custom">Custom</option>
-              </optgroup>
-              <optgroup label="China Providers" data-i18n-label="search.cnProviders">
-                <option value="bocha" data-i18n="search.providerBocha">Bocha AI (Bocha)</option>
-                <option value="metaso" data-i18n="search.providerMetaso">Metaso AI (Metaso)</option>
-                <option value="zhipu" data-i18n="search.providerZhipu">Zhipu AI (Zhipu)</option>
-                <option value="volcengine" data-i18n="search.providerVolcengine">Volcengine (Volcengine)</option>
-              </optgroup>
-            </select>
-            <div class="setting-hint" data-i18n="search.activeHint">Select the search provider for the current conversation, takes effect immediately after switching</div>
-          </div>
-
+          <div class="search-settings-intro"><strong>配置网络搜索</strong><p>选择服务商 → 粘贴 API Key → 保存后返回任务</p></div>
+          <div id="search-settings-status" class="search-settings-feedback" role="status"></div>
+          <div class="search-settings-tools"><button type="button" class="btn btn-ghost" id="search-settings-retry">重新读取</button><button type="button" class="btn btn-ghost" id="search-settings-return">返回任务</button></div>
           <div class="setting-group">
             <label for="search-provider-select" data-i18n="search.configProvider">Configure Search Provider</label>
             <select id="search-provider-select">
@@ -426,9 +435,10 @@
                 <option value="volcengine" data-i18n="search.providerVolcengine">Volcengine (Volcengine)</option>
               </optgroup>
             </select>
-            <div class="setting-hint" data-i18n="search.configHint">Select a provider to configure, saved settings will be auto-filled</div>
+            <div class="setting-hint">在服务商控制台创建 API Key，粘贴到下方。保存后使用所选服务商。</div>
           </div>
 
+          <p class="setting-hint">Key 保存在执行电脑，不进入聊天。搜索服务可能单独计费，保存不会发起测试搜索。</p>
           <!-- Dynamic fields container — rendered by JS based on provider -->
           <div id="search-fields-container"></div>
 
@@ -456,6 +466,61 @@
 
         <!-- Tab: System Config -->
         <div class="settings-tab-panel" data-tab="system">
+          <section class="setting-group automation-settings" aria-label="电脑与浏览器自动操作">
+            <header class="automation-settings-heading">
+              <span class="automation-settings-icon" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="3" width="18" height="13" rx="2"/><path d="M12 16v5m-4 0h8"/></svg></span>
+              <div><h3>电脑与浏览器操作</h3><p id="automation-host">操作将在 HogAgent 所在电脑执行</p></div>
+              <span id="automation-state" class="automation-state" role="status">待检查</span>
+            </header>
+            <div class="automation-settings-content">
+            <ol class="automation-stages" aria-label="启用步骤">
+              <li id="automation-stage-install"><span>1</span>安装组件</li>
+              <li id="automation-stage-device"><span>2</span>电脑端设置</li>
+              <li id="automation-stage-check"><span>3</span>检查连接</li>
+            </ol>
+            <dl class="automation-capabilities" aria-label="自动操作能力状态">
+              <div><dt>桌面操作</dt><dd id="automation-desktop-state">待检查</dd></div>
+              <div><dt>浏览器</dt><dd id="automation-browser-state">待检查</dd></div>
+              <div><dt>运行组件</dt><dd id="automation-install-state">待检查</dd></div>
+            </dl>
+            <p id="automation-settings-error" role="alert"></p>
+            <div id="automation-install-feedback" class="automation-install-feedback" role="status" hidden><span class="spinner" aria-hidden="true"></span><div><strong>正在安装运行组件…</strong><p id="automation-install-progress"></p></div></div>
+            <section id="automation-device-guide" class="automation-device-guide" aria-label="电脑端操作指引" hidden>
+              <div class="automation-device-heading"><span aria-hidden="true">2</span><strong id="automation-device-title"></strong></div>
+              <p id="automation-device-route"></p>
+              <div id="automation-device-mac" class="automation-device-examples" aria-label="操作示意，非实际权限状态" hidden>
+                <div><strong><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m4 3 16 7-7 3-3 7Z"/></svg>辅助功能</strong><p><span class="automation-device-app" aria-hidden="true">C</span>CuaDriver <span class="automation-device-toggle" aria-hidden="true"></span></p><small>开启此开关</small></div>
+                <div><strong><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="6" width="12" height="12" rx="2"/><path d="m15 10 6-3v10l-6-3"/></svg>屏幕录制</strong><p><span class="automation-device-app" aria-hidden="true">C</span>CuaDriver <span class="automation-device-toggle" aria-hidden="true"></span></p><small>开启此开关</small></div>
+              </div>
+              <div id="automation-device-windows" class="automation-device-examples" aria-label="操作示意，非实际运行状态" hidden>
+                <div><strong>登录并解锁桌面</strong><p class="automation-device-session"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="3" y="3" width="18" height="14" rx="2"/><path d="M12 17v4m-4 0h8"/><circle cx="12" cy="8" r="2"/><path d="M8 14c0-4 8-4 8 0"/></svg>同一 Windows 账号</p><small>保持桌面已登录、未锁屏</small></div>
+                <div><strong>任务计划程序库</strong><p>HogAgent-CuaDriver</p><small>右键 → 运行；已运行则跳过</small></div>
+              </div>
+              <p id="automation-device-hint"></p>
+              <details><summary>仍有问题？查看详细说明</summary><p id="automation-setup-steps" class="setting-hint" style="white-space: pre-line"></p></details>
+              <button type="button" class="btn btn-ghost" id="automation-permissions" hidden>在 Mac 打开授权引导</button>
+            </section>
+            <p id="automation-check-result" role="status" hidden></p>
+            <label class="automation-headless-option"><span><strong>后台运行浏览器</strong><small>无需打开窗口，登录状态与桌面浏览器独立</small></span><input type="checkbox" role="switch" id="automation-headless" aria-label="后台运行浏览器"><span class="automation-headless-switch" aria-hidden="true"></span></label>
+            <details class="automation-diagnostics"><summary>检测详情</summary><p id="automation-settings-status">尚未检查</p></details>
+            <details class="automation-consent"><summary><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m12 3 8 4v5c0 5-8 9-8 9s-8-4-8-9V7Z"/><path d="m8 12 3 3 5-6"/></svg>授权范围与风险说明</summary><p id="automation-consent">开启“电脑与浏览器自动操作”，即授权 HogAgent 在你下达的任务范围内，使用这台电脑的桌面、浏览器及已登录应用，自动点击、输入、操作文件和提交信息。操作可能产生误点击、误提交、数据泄露、文件损失或费用等风险。涉及最终扣款时，模型会依据对话中的明确授权操作，缺少授权时询问并等待。此规则属于模型软约束，无法保证所有支付都被拦截。请在你信任并愿意授权操作的电脑和账号上启用。</p></details>
+            </div>
+            <footer class="automation-settings-footer">
+              <small id="automation-action-hint">点击“启用并安装”即接受授权范围与风险说明。</small>
+              <div class="automation-settings-actions">
+                <div class="automation-settings-secondary">
+                  <button type="button" class="btn btn-ghost" id="automation-check">重新检查</button>
+                  <button type="button" class="btn btn-ghost" id="automation-refresh" hidden>刷新安装状态</button>
+                  <button type="button" class="btn btn-ghost" id="automation-repair">修复安装</button>
+                  <button type="button" class="btn btn-ghost" id="automation-disable">停用</button>
+                </div>
+                <div class="automation-settings-primary">
+                  <button type="button" class="btn btn-primary" id="automation-enable">启用并安装</button>
+                  <button type="button" class="btn btn-primary" id="automation-device-check" hidden>我已完成设置，检查连接</button>
+                </div>
+              </div>
+            </footer>
+          </section>
           <!-- Bash Sandbox Mode -->
           <div class="setting-group">
             <label for="sandbox-mode-select" data-i18n="settings.sandboxMode">Bash Sandbox Mode (not supported on Windows)</label>
@@ -520,24 +585,6 @@
             </div>
           </div>
 
-          <!-- Persistent Memory -->
-          <div class="setting-group">
-            <label class="toggle-label">
-              <input type="checkbox" id="memory-enabled-toggle">
-              <span data-i18n="settings.memoryEnabled">Persistent Memory</span>
-            </label>
-            <div class="setting-hint" data-i18n="settings.memoryEnabledHint">
-              Enable cross-session memory via Gateway KB MCP Server. Registers memory_save / memory_search tools. Takes effect on next session.
-            </div>
-          </div>
-
-          <div class="setting-group">
-            <label for="memory-mcp-kb-url" data-i18n="settings.memoryMcpKbUrl">Memory MCP Server URL</label>
-            <input type="text" id="memory-mcp-kb-url" placeholder="http://127.0.0.1:59101">
-            <div class="setting-hint" data-i18n="settings.memoryMcpKbUrlHint">
-              Gateway KB MCP Server endpoint. Auto-filled by Gateway; leave as-is unless customized.
-            </div>
-          </div>
         </div>
       </div>
       <div class="modal-footer">
@@ -622,6 +669,19 @@
     </div>
   </div>
   <link rel="stylesheet" href="/markdown-preview.css">
-  <script src="/app.js?v=20260912"></script>
+  <dialog id="group-dialog" aria-labelledby="group-title">
+    <form id="group-form">
+      <h3 id="group-title"></h3>
+      <input id="group-name" aria-labelledby="group-title" maxlength="80" autocomplete="off" />
+      <select id="group-choice" aria-labelledby="group-title"></select>
+      <p id="group-description" data-i18n="groups.keep"></p>
+      <div id="group-status" role="status"></div>
+      <div class="group-footer">
+        <button class="btn" type="button" id="group-cancel" data-i18n="groups.cancel">Cancel</button>
+        <button class="btn btn-primary" type="submit" id="group-save" data-i18n="groups.save">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+  <script src="/app.js?v=session-groups"></script>
 </body>
 </html>

@@ -5,11 +5,10 @@
 These TypeScript examples demonstrate HogAgent's stdin/stdout JSONL interface for conversations, tool execution, file delivery and session management.
 
 - **Website:** [ciweiai.com/hogagent.html](https://ciweiai.com/hogagent.html)
-- **Financial data sources and tools:** [Hedgehog Skills](https://github.com/hedgehog-finance/hedgehog-skills/)
 
 ## Requirements
 
-Use Node.js **>= 22.19.0**, install the dependencies in the repository root, and configure a model through the Web UI or `~/.hogagent/llm-settings.json`. Configure search and financial Skills separately when an example needs them. Node.js runs these TypeScript examples directly; no additional runner is required. Run the commands from the repository root.
+Use Node.js **>= 22.19.0**, install the dependencies in the repository root, and configure a model through the Web UI or `~/.hogagent/llm-settings.json`. Configure any additional tools or Skills your task needs. Node.js runs these TypeScript examples directly; no additional runner is required. Run the commands from the repository root.
 
 ```bash
 git clone https://github.com/hedgehog-finance/HogAgent.git

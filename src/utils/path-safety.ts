@@ -42,7 +42,7 @@ export function isPathInside(parentPath: string, childPath: string): boolean {
   const parent = api.resolve(normalizeInput(parentPath, api));
   const child = api.resolve(normalizeInput(childPath, api));
   const rel = api.relative(parent, child);
-  return rel === "" || (!!rel && !rel.startsWith("..") && !api.isAbsolute(rel));
+  return rel !== ".." && !rel.startsWith(`..${api.sep}`) && !api.isAbsolute(rel);
 }
 
 export function relativePathIfInside(parentPath: string, childPath: string): string | null {

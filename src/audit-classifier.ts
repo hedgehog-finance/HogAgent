@@ -1,3 +1,4 @@
+import { addTokenUsage, normalizeTokenUsage } from "./utils/token-usage.ts";
 import { encodeAuditMedia, registerMediaHooks } from "./media/context.ts";
 import { buildInstructionPrompt } from "./instruction-snapshot.ts";
 import { formatInstructionScope } from "./instruction-scope.ts";
@@ -88,11 +89,7 @@ function emptyAuditUsage(): AuditUsageStats {
 
 function addAuditUsage(target: AuditUsageStats, src: AuditUsageStats | undefined): void {
   if (!src) return;
-  target.input += src.input || 0;
-  target.output += src.output || 0;
-  target.cacheRead += src.cacheRead || 0;
-  target.cacheWrite += src.cacheWrite || 0;
-  target.totalTokens += src.totalTokens || 0;
+  addTokenUsage(target, src);
 }
 
 /**
@@ -130,12 +127,7 @@ function emitAuditUsage(
   usage: AuditUsageStats,
   tracking?: LlmTrackingContext,
 ): void {
-  const count = (value: number) => Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0;
-  usage = {
-    input: count(usage.input), output: count(usage.output),
-    cacheRead: count(usage.cacheRead), cacheWrite: count(usage.cacheWrite), totalTokens: count(usage.totalTokens),
-  };
-  usage.totalTokens = Math.max(usage.totalTokens, usage.input + usage.output + usage.cacheRead + usage.cacheWrite);
+  usage = normalizeTokenUsage(usage);
   if (usage.totalTokens === 0) return;
   emitEvent?.({
     type: "thinking_end",
@@ -178,7 +170,7 @@ When "skipClarification" is false, you MUST provide "clarificationQuestions" —
 - Conversation history supplies context and evidence, not a replacement objective. Keep completed work separate from the actions still required. File generation, audit success, and delivery registration are distinct facts; never infer successful delivery from an earlier completion summary or claim that an unresolved repair is already complete.
 - For continuation or repair requests, retain the supplied failure reasons and make the remaining corrective action explicit. Reuse existing outputs and preserve instructions against replanning or repeating completed work. Leave the final delivery decision to the executing model under the original runtime policy; do not invent a mode, rename required files, or prescribe internal metadata edits.
 - **simple** tasks: goals and acceptanceCriteria MUST be [].
-- **complex** tasks: extract goals and verifiable acceptance criteria. Persist files to ${deliverableDir} only when the request or applicable Skill requires file outputs; complexity alone never requires files.
+- **complex** tasks: extract goals and verifiable acceptance criteria. Require file deliverables under ${deliverableDir} only when the request or applicable Skill requires them; complexity alone never requires files.
 - For complex tasks, generate at most 4 acceptanceCriteria. Prefer important, deterministic, high-confidence criteria that decide whether the task is genuinely complete. Merge overlapping criteria and avoid overly strict or overly detailed checks that could cause unnecessary repeated rework.
 - Prioritize criteria covering: whether critical deliverables exist, whether core content is correct, whether explicit hard requirements are satisfied, and whether any blocking issue remains.
 - Persona: optimizedPrompt is a request from the user's perspective, not a report or promise from the executing assistant. Use first-person request language such as "我需要补交已有文件..." or "I need the existing files delivered..."; do not rewrite pending work as "我已完成...", "我将作为...", or "I have completed...". State supported historical facts separately from the requested action.
@@ -768,6 +760,10 @@ export async function auditScore(
     _activeAuditHarness = auditHarness;
     // Attach metadata hook for audit LLM calls
     if (usageOwner) registerLlmMetadataHook(auditHarness, usageOwner);
+    auditHarness.on("before_provider_request", () => {
+      if (resolved || isAbortRequested()) throw new OrchestrationAbortedError();
+      return undefined;
+    });
 
     // Turn-limit safeguard: the audit harness bypasses subscribeToHarnessEvents,
     // so enforce a local cap to stop runaway audit loops before the timeout.

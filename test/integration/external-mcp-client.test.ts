@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -67,6 +67,13 @@ describe("ExternalMcpClientManager stdio integration", () => {
     const visible = await manager.searchCapabilities({ kind: "tool" }) as Array<{ name: string }>;
     expect(visible.map((entry) => entry.name).sort()).toEqual(["echo", "read_env"]);
   });
+  it('does not start an MCP process for discovery that was already cancelled', async () => {
+    const controller = new AbortController();
+    controller.abort(new Error('Cancelled discovery'));
+    await expect(manager.probe('test-stdio', controller.signal)).rejects.toThrow('Cancelled discovery');
+    try { expect(manager.getViews()[0]?.status).toBe('disconnected'); }
+    finally { await vi.waitFor(() => expect(manager.getViews()[0]?.status).not.toBe('connecting')); }
+  });
 
   it("calls authorized tools and passes only explicitly mapped secret variables", async () => {
     const echo = await manager.callTool("test-stdio", "echo", { text: "hello" });
@@ -87,5 +94,31 @@ describe("ExternalMcpClientManager stdio integration", () => {
     const prompt = await manager.getPrompt("test-stdio", "review", { topic: "risk" });
     expect(prompt.content[0]).toMatchObject({ type: "text" });
     expect((prompt.content[0] as { text: string }).text).toContain("Review risk");
+  });
+
+  it.each(['legacy', 'modern'])('keeps tool discovery usable when a %s resource server has no templates method', async era => {
+    const config = manager.getSystemConfig();
+    const server = config.servers[0]!;
+    server.transport = { type: 'stdio', command: process.execPath, args: [join(process.cwd(), 'test', 'fixtures', `mcp-${era}-stdio-server.mjs`), '--templates-error=-32601'] };
+    server.exposure.allowedTools = ['*'];
+    await manager.saveSystemConfig(config);
+    const probe = await manager.probe('test-stdio');
+    expect(probe.status).toBe('connected');
+    expect(probe.catalog.protocolEra).toBe(era === 'legacy' ? 'legacy' : 'modern');
+    expect(probe.catalog.tools.length).toBeGreaterThan(0);
+    expect(probe.catalog.resourceTemplates).toEqual([]);
+    expect((await manager.searchCapabilities({ server: 'test-stdio', kind: 'tool' })).length).toBeGreaterThan(0);
+    if (era === 'legacy') {
+      expect(probe.catalog.resources).toEqual(expect.arrayContaining([expect.objectContaining({ uri: 'docs://allowed/readme' })]));
+      expect((await manager.callTool('test-stdio', 'echo', { text: 'still usable' })).content).toEqual([{ type: 'text', text: 'still usable' }]);
+    }
+  });
+
+  it.each([-32603, -32602])('does not hide template catalog failures other than method-not-found (%s)', async code => {
+    const config = manager.getSystemConfig();
+    config.servers[0]!.transport = { type: 'stdio', command: process.execPath, args: [join(process.cwd(), 'test', 'fixtures', 'mcp-legacy-stdio-server.mjs'), `--templates-error=${code}`] };
+    await manager.saveSystemConfig(config);
+    await expect(manager.probe('test-stdio')).rejects.toThrow(`test-stdio/resources/templates/list failed (JSON-RPC ${code})`);
+    expect(manager.getCachedCatalog('test-stdio')).toBeUndefined();
   });
 });

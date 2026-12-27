@@ -129,10 +129,6 @@
     "compressThresholdHint": "ツール結果がこのtoken数を超えると自動圧縮されます。デフォルト：5000。",
     "subagentMaxTurns": "サブAgent最大ターン数",
     "subagentMaxTurnsHint": "サブAgentがこのLLMターン数に達すると強制停止します。デフォルト：50。",
-    "memoryEnabled": "永続メモリ",
-    "memoryEnabledHint": "Gateway KB MCP Server を介してセッションを跨ぐメモリを有効にします。memory_save / memory_search ツールを登録します。次回のセッションで反映されます。",
-    "memoryMcpKbUrl": "メモリ MCP サーバー URL",
-    "memoryMcpKbUrlHint": "Gateway KB MCP Server のエンドポイント。Gateway により自動入力されます。カスタマイズする場合を除きそのままにしてください。",
     "showCacheStats": "キャッシュ統計を表示",
     "showCacheStatsHint": "LLM使用量情報にcache_read / cache_writeトークン数を表示します。"
   },
@@ -207,7 +203,7 @@
     "preview": "プレビュー"
   },
   "logo": {
-    "subtitle": "金融投資研究Agent"
+    "subtitle": "汎用 AI エージェント"
   },
   "search": {
     "activeProvider": "有効検索プロバイダー",

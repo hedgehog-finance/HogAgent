@@ -14,6 +14,11 @@ import { registerMediaHooks } from "./media/context.ts";
 
 import type { AgentHarness } from "./vendor/agent/harness/agent-harness.ts";
 import { estimateContextTokens } from "./vendor/agent/base.ts";
+import { createLogger } from "./utils/logger.ts";
+import { isAbortRequested } from "./agent-state.ts";
+import { OrchestrationAbortedError } from "./utils/llm-error.ts";
+
+const log = createLogger("llm-channels");
 
 /** Return the send delay for a context size. Thresholds are strictly greater-than. */
 export function getMainLlmSendDelayMs(contextTokens: number): number {
@@ -60,8 +65,31 @@ export function registerLlmMetadataHook(
   tracking: LlmTrackingContext,
 ): void {
   registerMediaHooks(harness);
-  harness.on("before_provider_payload", ({ payload }) => {
+  // Harness installs its AbortController after asynchronous turn preparation.
+  // Recheck HogAgent's sticky cancellation at the last pre-provider boundary.
+  harness.on("before_provider_request", () => {
+    if (isAbortRequested()) throw new OrchestrationAbortedError();
+    return undefined;
+  });
+  harness.on("before_provider_payload", ({ model, payload }) => {
     const body = payload as Record<string, unknown>;
+    // Record channel controls, never prompts, response text or credentials.
+    log.info("LLM request channels", {
+      sessionId: tracking.sessionId, provider: model.provider, model: model.id,
+      thinkingLevel: harness.getThinkingLevel(),
+      enableThinking: typeof body.enable_thinking === "boolean" ? body.enable_thinking : undefined,
+    });
     return { payload: { ...body, metadata: buildLlmMetadata(tracking) } };
+  });
+  harness.subscribe((event) => {
+    if (event.type !== "message_end" || event.message.role !== "assistant") return;
+    const message = event.message;
+    const content = Array.isArray(message.content) ? message.content : [];
+    log.info("LLM response channels", {
+      sessionId: tracking.sessionId, provider: message.provider, model: message.model,
+      responseId: message.responseId, stopReason: message.stopReason,
+      textChars: content.reduce((sum, block) => sum + (block.type === "text" ? block.text.length : 0), 0),
+      thinkingChars: content.reduce((sum, block) => sum + (block.type === "thinking" ? block.thinking.length : 0), 0),
+    });
   });
 }

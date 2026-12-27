@@ -1,5 +1,19 @@
 # HogAgent Web UI Guide
 
+Gateway uses the read-only full-history API locally to validate the committed prefix cursor. Only the initial capture sends all completed turns to the model; later captures send the saved memory and newly completed turns through background LlmRequest batching, without maintenance Work.
+
+Gateway long-term memory reads `switch_session(read_only=true, full_history=true)` from the complete persisted active branch, with 200-message pages. This path excludes failed/tool/internal text and does not append the display-only pending clarification question. A known failed assistant turn retains an empty-content `stopReason: error | aborted` marker, allowing Gateway to discard earlier partial replies from the same turn. Internal orchestration messages do not create user-turn failure markers. Capture keeps consecutive user inputs across pages, and a successful native retry without a new user message keeps the original question. This path never switches the running Harness. Ordinary Web UI history restores pending questions for interaction and preserves failed turns even when the response text is empty.
+
+## Structured display history
+
+Tool results retain their call IDs. History and live tool updates mask sensitive fields in objects and JSON text, including compound keys such as `access_token`, escaped quotes, numeric values and nested credential objects. Argument previews wait for the complete call before masking. This filtering does not identify arbitrary secrets in free text. Managed automation inputs expose the server and tool name, and results expose status and content types. The original branch remains unchanged. Empty failed turns retain terminal evidence in the protocol. The built-in Web UI skips empty text when rendering bubbles.
+
+Ordinary tools report success or failure in `tool_execution_end` without sending `output`. Progress updates can still carry masked output, and display history retains the masked result. In numbered file reads, masking skips the line-number prefixes between a JSON field name, colon and value. Managed calls keep their summary-only representation.
+
+When a JSONL record stores JSON inside a quoted string, the display filter also masks sensitive fields in that nested document. The file, the tool result used by the model and the persisted branch keep the original values. If a progress snapshot or numbered file read ends inside a recognizable sensitive string, masking covers its visible value through the line end. For an unfinished outer JSON string, the filter decodes the available prefix up to the last complete escape. Later records on separate lines remain readable. A fragment without a recognizable field name cannot be attributed to that field.
+
+The `full_history` API used by memory capture continues to filter tool calls/results and failed text, preserve failed-turn boundaries, and return numbered 200-message pages. Display parts do not enter memory prompts.
+
 ## Overview
 
 HogAgent includes a built-in browser interface for direct interaction without an external orchestrator. The Web UI provides chat, session management, model configuration, and theme customization.
@@ -70,6 +84,12 @@ Click **Apply** to persist the selected model and thinking level together throug
 
 The interaction regression suite (`test/web/workspace-interactions.test.ts`) uses the real HTML and client with mocked transport to check navigation, single-dispatch session transitions, frozen attachment/mode snapshots, resume failure, Quick attachment blocking, composer mode/IME behavior, settings saves, MCP transport switching, and token display without calling an LLM. The offline browser smoke test (`test/browser/webui-smoke.mjs`) additionally exercises responsive layout and visible controls in Chromium, including pausing/resuming chat scrolling during streaming and resetting it on session transitions at desktop and mobile widths. See the [WebUI audit](./web-ui-audit-2026-09-12.md) for commands, results, and coverage limits.
 
+### Skill Installation
+
+Git and ZIP uploads send the selected `user` and `scope` in the query string of `POST /api/skills/install`. The default user scope targets that user's registered workspace. System scope targets the shared HogAgent installation. The [management list](skills.md#discovery-process) shows the active copy and its scope. Removing a workspace override exposes the bundled copy again.
+
+Successful installs and removals queue `reload_config` for Web sessions in the affected workspace. System changes apply to every Web session. The menu updates from the returned inventory. External Node.js dependencies [require separate installation](skills.md#skill-dependencies). Other running CLI or Gateway processes have their own reload lifecycle.
+
 ### Chat Panel
 
 The server decodes subprocess JSONL incrementally as UTF-8, preserving Chinese characters and emoji split across stdout chunks. Malformed WebSocket envelopes receive an error without terminating the connection.
@@ -92,6 +112,12 @@ Long Task keeps intermediate assistant output in collapsible thinking sections. 
 History replay determines each assistant reply's presentation from the persisted planning/execution/final-summary prompt boundaries on the complete active branch, before applying compaction and filtering tool-only or empty messages. Final summaries and ordinary follow-ups remain normal replies, including after multiple Long Task rounds or session restoration. `complexAssistantCount` is an orchestration statistic, not an index into visible messages; it no longer controls rendering. Existing sessions are corrected when reopened, without rewriting their history. Unknown historical prompts default to normal replies rather than guessing from a cumulative count.
 
 ### Session Management
+
+Create a group in the history sidebar, then use a session’s move button to choose a group or return it to the ungrouped list. Names must be unique within the current account and contain 1–80 characters after trimming. Expand or collapse each group, rename it, or delete it to ungroup its sessions. Group changes preserve the active conversation and its JSONL history.
+
+Gateway-managed sessions automatically join `Hedgehog-GW` when created or resumed unless the user has already placed or ungrouped them. This group starts collapsed when the current session is outside it. Standalone sessions stay ungrouped until moved.
+
+See the [group command and response](orchestrator-integration.md#session_group) and [storage and isolation](architecture.md#session-management).
 
 Creating a new WebUI session removes the old process entry from the server registry. Process teardown sends SIGTERM and, if the child has still not exited after five seconds, SIGKILL; sending a signal alone does not count as process exit. The existing reconnect grace period is unchanged. While `new_session` waits for the old process to exit, commands, duplicate switches, and another socket attempting to reconnect to that retiring session receive an explicit error. They are not queued or replayed; send again after the new child emits `ready`. If the socket closes during the switch, the old process is retired without spawning a replacement.
 
@@ -124,7 +150,7 @@ Audit LLM usage is tracked independently from the main agent and persisted to `a
 
 Audit-only usage still opens the statistics tables, even before the main agent or a sub-agent has produced usage.
 
-Main usage history is restored from all persisted assistant message entries in the session, including calls before compaction and on abandoned branches. Those calls still consumed tokens even when their messages are no longer in the active context. Visible chat history continues to use the compacted active context; viewing history does not emit new usage increments to the Gateway.
+Main usage history is restored from all persisted assistant message entries in the session, including calls before compaction and on abandoned branches. Those calls still consumed tokens even when their messages are no longer in the active context. Visible chat history uses the complete persisted active branch. Viewing history does not emit new usage increments to the Gateway.
 
 ### Settings Panel
 
@@ -144,11 +170,11 @@ Main/audit provider choices match Gateway, including xAI, Groq and OpenRouter. E
 
 ### Theme Selector
 
-Switch between 10 built-in financial color themes. Each user's theme selection is persisted in `user_settings.json` and applied to the entire interface via CSS variable overrides.
+Switch between 10 built-in color themes. Each user's theme selection is persisted in `user_settings.json` and applied to the entire interface via CSS variable overrides.
 
 All themes share a common visual baseline: hairline borders for structural separation (`--border-light`), soft two-layer shadows, generous spacing, and elevated surfaces for the composer, floating menus, and modals. The default FinTech UI uses a white canvas and neutral gray sidebar with blue accents. The other nine palettes, including the dark Bloomberg palette, remain selectable; the layout uses their existing CSS variables.
 
-When generating visual content (HTML, tables, charts, PPT, etc.), the LLM receives the user's current theme color scheme in the system prompt, ensuring generated content matches the user's interface style.
+Standard and Long Task prompts include the selected theme key, palette and background for visual output. Display names and suggested use cases stay in the UI.
 
 | Key | Name | Best For |
 |-----|------|----------|
@@ -203,10 +229,10 @@ The warning in this tab is an operational topology rule. HogAgent does not block
 The System tab provides runtime configuration for:
 
 - Three-state Bash sandbox mode: strict `enabled`, `fallback` to a bare shell on initialization failure, or default `disabled` direct-shell access on macOS/Linux. The configuration label states that Windows does not support the sandbox; Windows ignores every value and always exposes an `UNSANDBOXED` Windows PowerShell or verified Git Bash. `cmd.exe` is unsupported.
-- Extension enable/disable toggles (content-compressor, sub-agent, delivery-manager, memory)
+- Extension enable/disable toggles (content-compressor, sub-agent, delivery-manager)
 - Extension-specific parameters (e.g., `textThreshold` for content-compressor, `maxTurns` for sub-agent)
 - `explicitCache` and `showCacheStats` toggles
-- Memory system enable/disable
+- Long-term memory management is available in Gateway/Web2; the old native memory toggle and URL input have been removed. Legacy ready/reconnect snapshots do not restore these controls or add their fields to Save requests. An old client that still submits `memoryEnabled`/`memoryMcpKbUrl` receives an explicit retired-setting error before any settings are changed. Refresh after upgrading; restart old Agent processes to load the new tool inventory.
 
 The internal `artifact-manifest` extension is intentionally not exposed as a toggle and its files are not shown as downloads.
 
@@ -265,3 +291,11 @@ Download streams are bounded to the announced Content-Length, including on persi
 ### 2026-11-02 多模态前端审计
 
 上传批次先一次性登记全部附件，再逐项上传；存在待上传或失败项时不能发送。新会话清空草稿后，旧批次不会继续把余下文件加入新会话。发送失败快照按 Session 绑定，旧会话 error/agent_end 不得恢复旧媒体或解除当前运行锁。普通文件在 Quick 和 /new 入口一致保持路径引用；无媒体时省略 attachments 字段。视频编码预览失败会显示提示并保留视频用途。jsdom 回归覆盖批次跨会话、失败恢复、晚到事件及视频错误，不能代替 Windows/Safari 实机测试。
+
+## 电脑与浏览器自动操作（1.2.7）
+
+System 设置页提供启用并安装、检查、修复、停用与浏览器无界面开关。对话区显示主机能力及按需设置卡。支付需要明确的对话授权，必要时 Agent 通过 `[ASK_USER]` 等待用户在原会话回复。旧支付卡片不会恢复，也不会阻止回复。重连或收到安装状态时，WebUI 不会自动发送草稿。恢复边界及完整风险告知见[使用指南](computer-automation.md)。
+
+服务启动按独立索引恢复未完成会话。单条索引损坏、文件名与连接身份不符，或用户工作区已不可用时，会保留原始记录并输出提示；其他有效会话及 Web 服务仍可启动。修复索引前不能据此推断原操作未执行，也不会自动重放未知动作。
+
+Long Task 以 `waiting_for_user` 结束当前 Run 时，WebUI 清除 busy/orchestrating 与自动恢复标志，允许用户回复；重新加载会话时从检查点恢复待回复问题。此等待不是进程失败，不触发后台自动续跑。

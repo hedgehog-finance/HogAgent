@@ -1,4 +1,17 @@
 {
+  "groups": {
+    "create": "＋ 新增分組",
+    "rename": "重新命名分組",
+    "delete": "刪除分組",
+    "move": "移至分組",
+    "none": "未分組",
+    "keep": "刪除後保留所有對話，移至未分組。",
+    "cancel": "取消",
+    "save": "確定",
+    "saving": "正在儲存…",
+    "invalid": "請輸入不重複的分組名稱（1–80 個字元）。",
+    "failed": "儲存失敗，請重新整理後再試。"
+  },
   "nav": {
     "chat": "對話",
     "skills": "技能",
@@ -129,10 +142,6 @@
     "compressThresholdHint": "工具回傳結果超過此token數時自動壓縮。預設：5000。",
     "subagentMaxTurns": "子 Agent 最大輪數",
     "subagentMaxTurnsHint": "子 Agent 達到此 LLM 輪數後強制停止。預設：50。",
-    "memoryEnabled": "持久記憶",
-    "memoryEnabledHint": "透過 Gateway KB MCP Server 啟用跨會話記憶，註冊 memory_save / memory_search 工具。下次會話生效。",
-    "memoryMcpKbUrl": "記憶 MCP 服務位址",
-    "memoryMcpKbUrlHint": "Gateway KB MCP Server 端點。由 Gateway 自動寫入，如無自訂需求請保持預設。",
     "showCacheStats": "顯示快取統計",
     "showCacheStatsHint": "在 LLM 用量資訊中顯示 cache_read / cache_write token 數量。"
   },
@@ -207,7 +216,7 @@
     "preview": "預覽"
   },
   "logo": {
-    "subtitle": "金融投研Agent"
+    "subtitle": "通用 AI 智慧體"
   },
   "search": {
     "activeProvider": "生效搜尋供應商",

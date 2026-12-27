@@ -2,14 +2,18 @@
 
 ## Overview
 
+For the complete current inventory, defaults and model-call scopes, see [Skills, extensions and tools](capability-inventory.md). Counts below refer to registrations, not tools active in every invocation.
+
 HogAgent provides a runtime-selected tool set. The six Node-backed file tools are always registered. On macOS/Linux, the legacy-named `bash` tool is controlled by `hogagent.json.sandboxMode`: `enabled` requires a validated OS sandbox and shared Python environment, `fallback` prefers that runtime but uses a marked bare shell when isolation is unavailable, and the default `disabled` mode selects the unrestricted direct shell immediately. Windows does not support the sandbox and ignores this setting; the same tool always runs a platform-marked `UNSANDBOXED` Windows PowerShell or verified Git Bash. `cmd.exe` is not supported.
+
+Shell timeout and user cancellation share an idempotent termination latch: overlapping signals start only one process-tree termination, including asynchronous Windows `taskkill`. The tool still waits for shell closure before resolving.
 
 The `bash` tool accepts only the `{ command, timeout? }` shell-command form, and commands should stay on one line. Skill CLIs use one portable rule on every platform: pass safe non-empty top-level scalar values as named arguments; for objects, arrays, `null`, multiline text, difficult quoting, or scalar-looking strings whose type must be preserved, create UTF-8 JSON with the `write` tool in a writable task/project directory using a unique `tmp-<skill-name>-<id>.json` basename. Pass only the path through the Skill's documented file option, never combine payload sources, and delete the temporary file after use. Windows PowerShell 5 is a key reason nested JSON is never inlined.
 
 | Category | Count | Description |
 |----------|-------|-------------|
-| **Pi-style Tools** | 6–7 | File operations and directory listing, plus conditional sandboxed shell execution |
-| **Custom Tools** | 4 | Math calculation, web search, web fetch, file delivery |
+| **Pi-style Tools** | 6–7 | File operations and directory listing, plus conditional platform shell execution |
+| **Custom Tools** | 3 | `math_calc`, `web_search`, `web_fetch`; file delivery belongs to an extension |
 | **Extension Tools** | Variable | Registered by enabled extensions; compression adds two tools only when enabled |
 
 ---
@@ -69,6 +73,8 @@ Run shell commands with configurable timeout. `bash` is a conditional capability
 
 On POSIX systems, HogAgent prefers `/bin/bash` and falls back to `/bin/sh`. On Windows it uses shell-specific invocation arguments (`-Command` or `-c`), resolves system PowerShell before `PATH` fallbacks, and accepts `bash.exe` only when an adjacent Git for Windows installation can be verified. Windows shells can access any path allowed to the HogAgent process account regardless of `sandboxMode`. Unsupported platforms or the absence of every platform shell candidate omit the tool.
 
+Shell stdin is closed: interactive commands must not wait for terminal input. Cancellation and timeout terminate the dedicated POSIX process group or request Windows `taskkill /F /T`, including ordinary child processes; they no longer kill only the shell. Already-cancelled commands do not spawn, and completed commands remove their abort listener. Commands that deliberately detach into independent services are outside this lifecycle contract. POSIX descendant termination has a real-process regression; Windows invocation is covered by protocol tests, not a Windows device run. See the [audit record](harness-session-audit-2026-11-03.md).
+
 ### Bash file boundary
 
 In normal sandboxed mode, the boundary is enforced by the operating system around the complete shell process tree; HogAgent does not try to parse command strings. Shell expansion, redirection, absolute paths, `..`, symlinks, Node/Python file APIs, and subprocesses therefore receive the same policy.
@@ -102,7 +108,7 @@ The normal Bash environment puts the venv first in `PATH`, sets `VIRTUAL_ENV`, `
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `command` | string | Yes | Single-line shell command; use named arguments for safe flat scalars and a unique UTF-8 `tmp-*.json` file for complex Skill parameters; never inline nested JSON |
-| `timeout` | number | No | Timeout in milliseconds (default: 30000) |
+| `timeout` | integer | No | Timeout in milliseconds, 0–2147483647 (default: 30000; 0 disables timeout) |
 
 ### `grep` — Regex Search
 
@@ -172,7 +178,7 @@ Search the web using one of 11 supported providers.
 | Zhipu AI | `zhipu` | `HOGAGENT_ZHIPU_API_KEY` |
 | Volcengine | `volcengine` | `HOGAGENT_VOLCENGINE_API_KEY` |
 
-> **Recommendation:** For pure search scenarios, prefer Bocha AI (cleanest structured data) or Metaso AI (supports deep research mode). For broadest Chinese domain coverage, choose Volcengine.
+> Provider names describe implemented adapters, not a guarantee of account access, network availability or result quality. Persist provider settings in `search_settings.json`; environment variables are fallbacks. A missing required configuration returns `not_configured` and triggers the existing main-run setup guide.
 
 ### `web_fetch` — Fetch Web Page
 
@@ -182,6 +188,8 @@ Fetch a web page and convert its content to Markdown.
 |-----------|------|----------|-------------|
 | `url` | string | Yes | Web page URL |
 | `max_length` | number | No | Maximum content length |
+
+## File delivery (extension)
 
 ### `deliver_files` — Batch File Delivery
 
@@ -207,8 +215,8 @@ These tools are registered at runtime by extensions:
 | `query_tool_result` | content-compressor (opt-in) | Filter, sort and aggregate cached structured data |
 | `spawn_sub_agent` | sub-agent | Spawn isolated sub-agent |
 | `deliver_files` | delivery-manager | Batch deliver files |
-| `memory_save` | memory | Save persistent memory; forwards the current trusted `work_id` when available so Gateway records `source_work_id`, otherwise omits it |
-| `memory_search` | memory | Search persistent memory |
+| `mcp_discover`, `mcp_call_tool`, `mcp_read_resource`, `mcp_get_prompt`, `mcp_operation` | external-mcp | Existing five meta tools, registered when an effective server is enabled; top-level only |
+| `mcp__<server>__<tool>` | external-mcp | Configured allowlisted direct exposure; top-level only |
 
 ---
 
@@ -259,3 +267,22 @@ const parameters = Type.Object({
 - [RPC Protocol](./orchestrator-integration.md)
 
 Gateway ordinary Sessions honor write.artifact_role via the existing overrides registry; Development rejects such overrides before mutation. Saved web_fetch data carries content-bound origin notes in either mode. See [Artifact Manifest](artifact-manifest.md) for partial failures, current-run fallback and provenance.
+
+## Computer and browser automation
+
+Managed desktop/browser capabilities become usable only after host configuration, installation and permission checks. The terminal displays separate desktop/browser availability. Payment authorization uses explicit conversation context; missing or changed authorization prompts a question and pauses the original task. See [the automation guide](computer-automation.md) for consent, recovery and verification limits.
+
+The seven dedicated tools removed on 2026-11-04 are:
+
+| Removed tools | Replacement |
+| --- | --- |
+| `enter_payment_flow`, `payment_flow_status`, `cancel_payment_flow`, `complete_payment_flow` | Conversational rules and existing task cancellation; no payment classifier or flow state machine |
+| `automation_reconcile_action` | A fresh explicit read of the original target, followed by model judgment; native uncertain locks remain enforced |
+| `request_automation_setup` | Runtime capability failure opens the existing setup card; manual settings remain available |
+| `request_web_search_setup` | A main-run `web_search` configuration error opens the existing search card |
+
+The five MCP tools (`mcp_discover`, `mcp_call_tool`, `mcp_read_resource`, `mcp_get_prompt`, `mcp_operation`) and `mcp__server__tool` exposure remain unchanged. This change adds no generic authorization tool or deferred toolset loader. Low-frequency behavior handled by prompts or runtime code does not need another tool schema.
+
+Persistent Agent memory is accessed through hog-gateway-tools, not native function tools. The old memory extension is retired. See [Skill routing](skills.md#unified-long-term-memory-skill).
+
+The old `memory_save`/`memory_search` registrations are removed; `memory_recall` is not a native tool. Skill commands such as `memory-save` and `memory-recall` remain available through Gateway General MCP. Independent providers can expose their own tools through External MCP without implementing Gateway's database schema. No global tool-name blacklist is added for user-installed extensions or external providers.

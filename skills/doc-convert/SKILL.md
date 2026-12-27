@@ -5,7 +5,7 @@ description: >
     Applicable: document conversion, format transformation, report export, content extraction.
     Triggers: convert document, PDF to markdown, docx to markdown, docx to html, html to markdown, markdown to pdf, html to pdf.
     Blocking: password-protected documents, scanned PDF OCR, interactive PDF forms.
-version: 2.1.2
+version: 2.1.3
 ---
 
 # DocConvert — Multi-Format Document Conversion
@@ -22,6 +22,16 @@ Convert between Markdown, HTML, PDF, and DOCX.
 | DOCX | HTML | docx-to-html.mjs | mammoth |
 | HTML | Markdown | html-to-markdown.mjs | turndown |
 | DOCX | Markdown | docx-to-markdown.mjs | mammoth→turndown (LLM-switchable) |
+
+## PDF layout and readability
+
+- Follow the requested style or infer one from the document's purpose and audience. Coordinate typography, hierarchy, margins, spacing and restrained accents for a polished reading experience; preserve the source's meaning and data.
+- Give Markdown elements distinct reading roles: clear heading levels, comfortable paragraphs, aligned list indents, selective emphasis, and quotations visually separated from body text. Let content guide the layout rather than imposing a fixed template.
+- Make tables easy to scan with clear headers, aligned numeric columns and adequate cell spacing. For long or wide tables, repeat headers and consider splitting by logical groups or using a wider page before reducing type size.
+- Keep code and long links within the page; distinguish inline code from prose. Keep figures, captions, formulas and source notes legible and close to what they explain. Verify that any renderer-dependent Markdown extensions actually render.
+- Control page breaks so headings stay with following content and short related blocks stay together; allow long blocks to flow. Check the rendered PDF for awkward breaks, excess blank space, clipped tables, missing glyphs and text that is too small at normal reading size, then refine. Report if visual inspection is unavailable.
+
+For Markdown → PDF, supply task-specific styling through `--css`; for more elaborate layouts, prepare styled HTML and use HTML → PDF. These are design cues, not a prescribed palette, font, page count or layout.
 
 ## Script Usage
 

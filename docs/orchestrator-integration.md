@@ -6,6 +6,10 @@
 
 HogAgent communicates with its orchestrator via a **JSONL (newline-delimited JSON) protocol** over stdin/stdout. The orchestrator sends **commands** to HogAgent via stdin; HogAgent emits **events** via stdout.
 
+Long Task publishes `orchestration_completed` after asynchronous delivery finalization settles and immediately before its owning `agent_end`. If cancellation occurs during delivery, the outer Prompt owns both terminal events; the orchestration wrapper does not emit an early duplicate. Audit-key fallback still closes the orchestration interval before continuing in Standard mode. Event names and payloads are unchanged.
+
+An immediate `abort` settles its Harness and all extension cleanup before writable session publication (`new_session`, `resume_session`, or writable `switch_session`). Its `abort_completed` therefore belongs to the originating session and precedes the target session's readiness/history event. During that publication boundary, new immediate controls retain the existing conflict response. Read-only history remains available. A synchronous extension-hook exception is isolated without skipping later cleanup callbacks; output failure cannot retain the internal cancellation barrier forever.
+
 ---
 
 ## Process Startup
@@ -73,7 +77,7 @@ hogagent --user hedgehog --mode rpc --session <session-id> [--workspace <path>]
 One JSON object per line. Each object must have a nonempty string `type` field. Null, arrays, scalars and missing/blank types receive an `error` event without entering the command queue:
 
 ```jsonl
-{"type":"prompt","text":"Analyze this stock: AAPL"}
+{"type":"prompt","text":"Explain how a web cache works"}
 {"type":"abort"}
 ```
 
@@ -85,7 +89,7 @@ One JSON object per line. Each has `type`, `session_id` and `timestamp`:
 - After creating or switching sessions, subsequent events automatically use the updated `session_id`
 
 ```jsonl
-{"type":"ready","session_id":"abc-123","version":"1.2.2","capabilities":{...},"timestamp":"2025-01-15T10:00:00.000Z"}
+{"type":"ready","session_id":"abc-123","version":"1.2.8","capabilities":{...},"timestamp":"2025-01-15T10:00:00.000Z"}
 {"type":"agent_start","session_id":"abc-123","timestamp":"2025-01-15T10:00:01.000Z"}
 {"type":"message_start","session_id":"abc-123","role":"assistant","timestamp":"2025-01-15T10:00:02.000Z"}
 ```
@@ -230,7 +234,7 @@ Inject a steering message into a running agent (mid-stream guidance). **Bypasses
 For a process serving more than one session, include the active `session_id` on `steer`, `follow_up`, and `abort`. When present, it must be a non-empty string. A mismatched or malformed ID is rejected before the immediate command can affect another session or invalidate its queued prompts. All three controls are also rejected during the short commit phase of `new_session`/`resume_session`. Omitting `session_id` is retained for legacy single-session clients only. HogAgent multiplexes sessions sequentially: one process has one active Harness and at most one Prompt Run.
 
 ```json
-{"type": "steer", "text": "Focus on the financial aspects"}
+{"type": "steer", "text": "Focus on cache invalidation"}
 ```
 
 | Field | Type | Required | Description |
@@ -254,9 +258,13 @@ Queue a follow-up message to be processed when the current Harness execution wou
 |-------|------|----------|-------------|
 | `text` | string | Yes | Follow-up prompt |
 
+`follow_up` accepts the same optional `session_id`, `expected_run_id` and `request_id` guards as `steer`. Both use one admission path, reject non-string/blank supplied text, and recheck Session, Prompt Run and Harness ownership after asynchronous media preparation. A rejected control emits a correlated `error` with its `command_type`; a stale owner carries `code: "CONFLICT"`. Media preparation or validation failures before calling the Harness queue carry `code: "INVALID_INPUT"`: the correction was not queued and remains editable. Errors after dispatch starts retain unknown delivery status unless the Harness explicitly rejects invalid state. Gateway preserves these classifications; neither error terminates the original Prompt Run. Acknowledgements do not guarantee consumption.
+
 #### `abort`
 
 Abort the current agent run. This is an **asynchronous operation** — the `aborted` event is emitted only after the abort completes, and the terminal `abort_completed` settle event is guaranteed at the end of abort handling. In `long_task` mode, an LLM response with `stopReason: "aborted"` is normalized to the same `aborted` lifecycle event rather than an `error` event.
+
+Successor prompts wait for the previous cancellation hooks to settle. Cancellation during session preparation survives session-state publication; cancellation during Harness preparation is checked again before provider dispatch. Quick/Standard cancellation before the first model call still emits `agent_end` with `reason: "cancelled"`. Delivery-hook failure produces an error terminal, and cancellation during delivery takes precedence over completion; Long Task recovery checkpoints are retained.
 
 ```json
 {"type": "abort"}
@@ -387,15 +395,15 @@ Update the in-memory LLM provider configuration using the existing provider obje
 
 #### `install_skill`
 
-Install a skill by name.
+Refresh [Skills already on disk](skills.md#via-rpc-command) and verify the requested frontmatter name. A missing Skill returns `error`.
 
 ```json
-{"type": "install_skill", "name": "hedgehog-stock-research"}
+{"type": "install_skill", "name": "link-checker"}
 ```
 
 #### `reload_config`
 
-Reload skills, refresh the existing in-memory `skillsConfig` object, and apply persisted extension settings after the current top-level task finishes. An optional `request_id` is echoed on completion/error (including queue rejection). `config_reloaded` carries the live `builtin_tools` and saved `systemConfig`; it is emitted only after application completes. Gateway waits for that correlated result, not just a successful stdin write. The command name, FIFO boundary and acknowledgement order are unchanged. External MCP has its own `reload_mcp_servers` command so an MCP configuration failure cannot interfere with this existing workflow.
+Reload skills, refresh the existing in-memory `skillsConfig` object, and apply persisted extension settings after the current top-level task finishes. An optional `request_id` is echoed on completion/error (including queue rejection). `config_reloaded` carries the live `builtin_tools`, refreshed `installed_skills` and saved `systemConfig` after application completes. Gateway waits for that correlated result, not just a successful stdin write. The command name, FIFO boundary and acknowledgement order are unchanged. External MCP has its own `reload_mcp_servers` command so an MCP configuration failure cannot interfere with this existing workflow.
 
 ```json
 {"type": "reload_config", "request_id": "reload-1"}
@@ -414,6 +422,20 @@ These commands belong to HogAgent's own protocol. An orchestrator does not need 
 
 Success events are `mcp_servers`, `mcp_servers_saved`, `mcp_probe_result`, and `mcp_servers_reloaded`. Failures emit `mcp_error` with `request_id`, `command_type`, `code`, and a sanitized message. See [External MCP Client](./external-mcp.md) for configuration and topology rules.
 
+#### Managed computer automation (1.2.7)
+
+Automation configuration belongs to the existing [configuration API](./configuration-api.md): `get_automation`, `save_automation`, `check_automation`, and `repair_automation`. The authenticated Web/Gateway host owns enabling and installation; model-visible tools cannot accept the first-enable notice. `ready.capabilities.automation`, `state.capabilities.automation`, and `automation_status.automation` carry the effective snapshot: enabled state, Cua preference, headless mode, desktop/browser availability and reasons, installation state, conversation payment policy, empty pending interactions, and recovery requirements. Refresh after model, Session, connection, or environment changes. Installed binaries alone do not establish desktop access.
+
+Payment authorization is conversational (`paymentPolicy: "conversation"`). New runtimes publish no payment interactions; `pending` remains empty and legacy `respond_interaction` is rejected as expired. No dedicated payment or recovery model tools exist.
+
+An explicit main-model `[ASK_USER]` request ends with `agent_end.reason: "waiting_for_user"`. Long Task persists its checkpoint and question before releasing the Run, including questions from the final summary; a publication failure is reported as an error. Reopening the Session restores the question as a visible message. Gateway pauses the Work, retains the original Task/Session for continuation, releases the live Run/deadline and does not dispatch downstream work. A user reply uses the existing Task continuation path and remains available to later groups and final audit after restart. It does not add audit retry quota. SessionPool and standalone WebUI release their busy/orchestration flags at this boundary; automatic continuation is not authorization.
+
+Before the first managed side effect, a Gateway Chat receives `automation_task_required` with `request_id`, `session_id`, `run_id`, `goal`, and `mode`; that Prompt ends with `agent_end.reason: "automation_handoff"`. Gateway persists its idempotent handoff into one hard Work/Task. An existing Task instead supplies its `work_id`/`task_id`; after persisting recovery ownership the host acknowledges with private `automation_admitted` (`requestId`, `sessionId`, `runId`, `taskId`, `_automation_host: true`). This ACK is never a public user/Agent command. Host-created `current_run.attributes.automation` carries `managed` and `recovery` flags. Observations alone remain in Chat.
+
+Managed native calls use the existing External MCP client and action journal. Direct calls and generic `mcp_call_tool` share the guard; opaque native task updates and old input-request responses are rejected. Dispatch begins inside the connected MCP concurrency permit, with a final cancellation and ownership check. Failures known to precede native dispatch cancel the action and release its lease. Screenshots remain actual image blocks after text compression. Quick mode, read-only planning/audit, and restricted subagents do not gain these tools. See [computer automation](./computer-automation.md) for conversational authorization limits, independent browser profiles, and conservative recovery when an old native call cannot be proven stopped. Relay forwards the existing channels unchanged.
+
+After waiting for desktop ownership, actions recheck whether every unknown action has a fresh same-target read in this Run. Read evidence permits the model to decide what to do next, without changing the old outcome or clearing uncertain native leases. Recovery status distinguishes `observation_required` from `outcome_unverified`. Native reconnect still invalidates prepared writes.
+
 ---
 
 ## RPC Event Reference
@@ -428,11 +450,11 @@ Emitted once on startup **and also on `resume_session`**. Contains full capabili
 {
   "type": "ready",
   "session_id": "abc-123",
-  "version": "1.2.2",
+  "version": "1.2.8",
   "capabilities": {
-    "extensions": ["sub-agent", "delivery-manager", "artifact-manifest", "memory", "external-mcp"],
+    "extensions": ["sub-agent", "delivery-manager", "artifact-manifest", "external-mcp"],
     "builtin_tools": ["read", "write", "edit", "bash", "grep", "find", "ls", "math_calc", "web_search", "web_fetch"],
-    "installed_skills": ["fin-calc", "gen-chart", "playwright", "print-pdf"],
+    "installed_skills": ["doc-convert", "gen-chart", "gen-ppt", "skill-creator", "table-convert"],
     "supports_compaction": true,
     "supports_sub_agent": true,
     "runtime_context": {
@@ -482,7 +504,7 @@ Agent begins processing a prompt.
 
 Agent finished processing.
 
-Main Harness, prompt failure and orchestration boundaries carry an explicit `reason`: `completed`, `error`, `cancelled`, `max_turn_requests`, or `context_compaction_failed`, with an `error` detail when available. Synthetic clarification/success events and older versions may omit reason. The final assistant outcome determines Harness status; an earlier failed tool does not taint a later successful result. Benign provider-tail errors remain completed. Prompt input/session/runtime rejection and conversation-handler exceptions also put the failure on the terminal event. A failed delivery-finalization hook is terminated by the owning prompt, never preceded by a successful orchestration terminal.
+Main Harness, prompt failure and orchestration boundaries carry an explicit `reason`: `completed`, `error`, `cancelled`, `max_turn_requests`, or `context_compaction_failed`, with an `error` detail when available. Synthetic clarification/success events and older versions may omit reason. The final assistant outcome determines Harness status; an earlier failed tool does not taint a later successful result. Benign provider-tail errors remain completed. Prompt input/session/runtime rejection and conversation-handler exceptions also put the failure on the terminal event. A failed delivery-finalization hook produces one error terminal from the native Harness bridge or the owning Long Task orchestration boundary, never a preceding success terminal. The last allowed tool-free reply is valid; turn-limit termination applies when tool results require another model turn.
 
 Consumers keep tool failures and standalone `error` notifications as process feedback until an explicit outer terminal arrives; they must not release the run or dispatch queued prompts solely on an error notification. Internal events and intermediate orchestration boundaries are excluded. Do not infer failure merely from a previous diagnostic after a successful terminal.
 
@@ -610,6 +632,10 @@ Planning is read-only Skill discovery: only an already-active `read` tool remain
 }
 ```
 
+For `tool_call_stream`, HogAgent emits the start marker immediately. A key and its value can arrive in separate model chunks. HogAgent waits for the completed call and sends a single masked argument preview before the end marker. Generic MCP, managed automation and unknown tools receive an empty preview with `redacted: true`. The execution request retains its original arguments.
+
+Argument previews, progress updates and display history apply the same field masking to JSON inside quoted strings, including numbered JSONL reads. When the field name and opening quote are present but the value is interrupted, the visible part of the value is masked through the line end. Decoding an interrupted outer string stops at the last complete escape.
+
 #### `tool_execution_update`
 
 ```json
@@ -623,6 +649,8 @@ Planning is read-only Skill discovery: only an already-active `read` tool remain
 ```
 
 #### `tool_execution_end`
+
+Ordinary tools report completion through `is_error` and omit `output`, even when no progress update was sent. Managed desktop and browser calls and unmatched generic MCP calls include only a summary in `output` with `redacted: true`. The completed argument preview also carries the call ID so interleaved tools can be associated before execution starts.
 
 ```json
 {
@@ -725,7 +753,7 @@ New session created via `new_session`.
 
 #### `session_switched`
 
-Switched to a historical session via `switch_session`.
+This event returns the history requested by `switch_session`. When a read-only command supplies a `request_id`, the RPC layer echoes it on `session_switched` or `session_history_error`. Match concurrent reads by request and session, including when a memory page fails during a display read.
 
 ```json
 {"type": "session_switched", "session_id": "...", "messages": [...], "title": "...", "mode": "standard", "timestamp": "..."}
@@ -733,18 +761,18 @@ Switched to a historical session via `switch_session`.
 
 #### `session_list`
 
-Response to `list_sessions`.
+Response to `list_sessions` or a successful `session_group` edit. The optional `request_id` correlates edits. The `membership` object maps visible session IDs to group IDs. A missing or empty entry displays as ungrouped.
 
 ```json
-{"type": "session_list", "sessions": [...], "current_session_id": "...", "timestamp": "..."}
+{"type": "session_list", "sessions": [{"id":"s1"}], "current_session_id": "s1", "groups": [{"id":"g1","name":"Research"}], "membership": {"s1":"g1"}, "timestamp": "..."}
 ```
 
 #### `skill_installed`
 
-A skill was installed.
+The Skill was installed or confirmed after a refresh. Replace the cached list using `installed_skills` when present. A Git repository name can differ from the loaded name.
 
 ```json
-{"type": "skill_installed", "session_id": "abc-123", "name": "hedgehog-stock-research", "timestamp": "..."}
+{"type": "skill_installed", "session_id": "abc-123", "name": "link-checker", "installed_skills": ["doc-convert", "gen-chart", "gen-ppt", "skill-creator", "table-convert", "link-checker"], "timestamp": "..."}
 ```
 
 #### `config_reloaded`
@@ -752,7 +780,7 @@ A skill was installed.
 Configuration was reloaded.
 
 ```json
-{"type": "config_reloaded", "session_id": "abc-123", "timestamp": "..."}
+{"type": "config_reloaded", "session_id": "abc-123", "request_id": "reload-1", "installed_skills": ["doc-convert", "gen-chart", "gen-ppt", "skill-creator", "table-convert"], "timestamp": "..."}
 ```
 
 #### `models_refreshed`
@@ -913,23 +941,42 @@ List all available sessions.
 {"type": "list_sessions"}
 ```
 
-**Response event:** `session_list` — contains `sessions` array and `current_session_id`.
+Returns [`session_list`](#session_list).
+
+#### `session_group`
+
+Update the current user’s [sidebar groups](web-ui.md#session-management). The command returns an updated [`session_list`](#session_list) or a `session_group_error` with reason `invalid_name` or `save_failed`. Both responses echo the request ID.
+
+| Operation | Required fields |
+|---|---|
+| `create` | `name` |
+| `rename` | `group_id`, `name` |
+| `move` | `session_id`, `group_id` (null to ungroup) |
+| `delete` | `group_id` |
+
+```json
+{"type":"session_group","operation":"move","session_id":"s1","group_id":"g1","request_id":1}
+```
 
 #### `switch_session`
 
-Switch to a historical session (read-only mode).
+Read a historical session without switching the active Harness.
 
 ```json
-{"type": "switch_session", "session_id": "uuid-here"}
+{"type": "switch_session", "session_id": "uuid-here", "read_only": true, "request_id": "history-1"}
 ```
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `session_id` | string | Yes | Session ID to switch to |
+| `session_id` | string | Yes | Session ID to read |
+| `read_only` | boolean | No | Set to `true` for concurrent reads without session repair or an active session change |
+| `request_id` | string | No | Supply a distinct ID per concurrent read. RPC echoes it on success and failure. |
 
 **Response event:** `session_switched` — contains `messages` array, `title`, `mode`, a `files` array reconstructed from durable native tool and automatic delivery receipts, `usageHistory` (per-turn token usage of the main agent), `subAgentUsage` (per-sub-agent aggregated stats restored from `sub-agent-usage.json`, rendered as a table and merged into the main agent's totals by the UI), and `auditUsage` (audit LLM token usage records restored from `audit-usage.json`, accumulated separately by the UI) for display. Historical download cards are not reconstructed from `final-output-*` filenames because delivery is an event/task-history fact; the Gateway keeps its own durable delivery records.
 
-`usageHistory` includes all persisted assistant calls in the session, including compacted history and abandoned branches. `messages` still uses the compacted active context. Restored usage is a display snapshot, not a fresh consumption event, and must not be accumulated again by external accounting consumers.
+`usageHistory` includes all persisted assistant calls in the session, including compacted history and abandoned branches. Display `messages` come from the complete persisted active branch, including entries before compaction. External accounting consumers must avoid counting restored usage again.
+
+Main events/history, classification retry accumulation and sub-agent aggregation normalize each call's counters before addition: invalid/negative counters become zero, and `totalTokens` is at least `input + output + cacheRead + cacheWrite`. These Pi-normalized input counters exclude cached input; the formula must not be applied directly to raw provider counters that include cache. Provider-only totals remain accounted separately from component-only calls. Audit usage remains a separate display counter.
 
 > **Note:** After switching, the session is read-only. Sending `prompt`/`steer`/`follow_up` will return an error. Use `resume_session` to restore write access, or `new_session` to start a fresh session.
 
@@ -972,12 +1019,12 @@ Install a skill by cloning a Git repository.
 Save API key for a skill to `$HOGAGENT_USER_DIR/skills_config.json` when that variable is set, otherwise `~/.hogagent/skills_config.json`. Multiple skills are stored in the same file. The RPC accepts `apiKey`; the persisted skill entry uses the standard `"api-key"` field.
 
 ```json
-{"type": "configure_skill", "name": "hedgehog-stock-research", "apiKey": "..."}
+{"type": "configure_skill", "name": "link-checker", "apiKey": "..."}
 ```
 
 Response event:
 ```json
-{"type": "skill_configured", "name": "hedgehog-stock-research", "configPath": "~/.hogagent/skills_config.json"}
+{"type": "skill_configured", "name": "link-checker", "configPath": "~/.hogagent/skills_config.json"}
 ```
 
 Skill scripts read this file and use the key as Bearer token when calling remote APIs.
@@ -1177,7 +1224,7 @@ The `prompt` command's optional `mode` field is a **hard routing directive**:
 
 | Scenario | Behavior |
 |----------|----------|
-| `mode` = `quick` | Main Harness, no tools, no skills. Optional `thinking_level` overrides this call only; otherwise the persisted quick setting is used, then `off` |
+| `mode` = `quick` | Main Harness, no tools, no skills; prior knowledge and supplied conversation content only. No default report sections. Ask the user to switch to Standard for external verification or actions. Optional `thinking_level` overrides this call only; otherwise the persisted quick setting is used, then `off` |
 | `mode` = `standard` | Main Harness, all tools, filtered skills |
 | `mode` = `long_task` | Audit model (if configured) optimizes prompt → orchestrator → audit scoring. If audit model closed/not configured — or its key/quota is unusable — degrades to `standard` for the turn. If the **main** LLM returns a key/quota error during orchestration, the conversation fails fast with an `error` event (no redo loops) |
 | `mode` not specified | Defaults to `standard` |
@@ -1199,3 +1246,15 @@ The delivery event now includes stable `id`, `session_id`, `run_id`, `fingerprin
 ## 多模态附件（1.2.6）
 
 模型能力、两个上传入口、原生图片／视频、队列及审核协议见[多模态输入](multimodal-input.md)。旧附件默认普通文件；只有显式媒体用途才将内容传入模型。
+
+### Gateway investment-style execution summaries
+
+Gateway sends personal/system style summaries as reference data in `run_context.attributes.investment_style` (`selected` snapshot or `none`). The existing runtime system segment carries them through planning, groups and audit without synthetic user messages. Gateway rehydrates Work snapshots on continuation; HogAgent does not resolve preferences or change authoring/preview/save. Quick uses the supplied summary only. Gateway checks the advertised `current_run_max_bytes` before dispatch (64 KiB fallback). Unit coverage exercises frozen Long Task inheritance; this is not live-model behavioral verification.
+
+## Full history for Agent memory
+
+Gateway integrations must not inject native `memory.enabled`/`memory.mcpKbUrl` settings or expect native `memory_save`/`memory_search` tools. Use the Gateway-distributed `hog-gateway-tools` Skill and General MCP. `save_settings.systemConfig` rejects retired `memoryEnabled`, `memoryMcpKbUrl`, and `memory` fields before persistence; upgrade/refresh old clients. The read-only history contract below remains available to Gateway's automatic capture.
+
+`switch_session` accepts `read_only: true, full_history: true, after_entry_id?: string`. It returns `history_complete: true`, `hasMore` and numbered message IDs (200 per page), reading the complete persisted active branch before compaction filtering. The ordinary display path also reads the persisted branch and exposes ordered process `parts`; it does not substitute the model compaction summary. This operation never changes the active Harness/session. Gateway rejects legacy HogAgent replies lacking the complete-history marker for memory capture. Thinking, tool calls, internal control inputs and known failed assistant text are excluded. Failed user-facing turns retain `{ role: "assistant", content: "", type: "message", stopReason: "error" | "aborted" }` boundaries; consume these before dropping empty content so partial replies from the same turn cannot be captured as facts. Consecutive user inputs remain grouped until a valid answer; an in-place native retry may complete the original question without another user message. The memory capture projection remains separate from structured display history.
+
+Gateway performs automatic memory capture and period-note generation through background `LlmRequestService/json_object_extract`, including checkpointed batching for long input; it does not dispatch maintenance Work. After the initial capture, only the saved memory plus new successful turns are sent to the model. Gateway may still read the full native history locally to verify its committed prefix cursor; do not truncate or replace that read-only history with display summaries. No new HogAgent tool or native memory extension is involved.

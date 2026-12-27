@@ -22,8 +22,10 @@ for (const [from, to] of [
   ["echarts/NOTICE", "echarts-NOTICE.txt"],
   ["echarts/licenses", "echarts-licenses"],
 ]) cpSync(new URL(`../node_modules/${from}`, import.meta.url), new URL(to, preview), { recursive: true });
-// The generated snapshot keeps standalone builds independent of the Web2 checkout.
-cpSync(new URL('./chart-data.js', import.meta.url), new URL('chart-data.js', preview));
+// Generated modules keep standalone builds independent of the Web2 checkout.
+for (const name of ['chart-data.js', 'markdownFence.js']) {
+  cpSync(new URL(`./${name}`, import.meta.url), new URL(name, preview));
+}
 for (const [from, to] of [
   ["../src/web/markdown-document.ts", "markdown-document.js"],
 ]) {

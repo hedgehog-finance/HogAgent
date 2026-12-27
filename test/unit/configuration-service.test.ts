@@ -14,6 +14,62 @@ const write = (settings: unknown) => writeFileSync(join(systemDir, "llm-settings
 const read = () => JSON.parse(readFileSync(join(systemDir, "llm-settings.json"), "utf8"));
 
 describe("shared LLM configuration boundaries", () => {
+  it("keeps an omitted default visible across login, discovery and key rotation", async () => {
+    expect((await executeConfigurationRequest({ type: "get_settings" })).settings).toEqual({});
+    const modelId = "qwen3.8-flash";
+    const baseUrl = "https://fixture.test/v1";
+    const sync = (apiKey: string, model: string) => executeConfigurationRequest({
+      type: "sync_credentials", llm: { apiKey, baseUrl, model },
+    });
+    expect(await sync("key", modelId)).toMatchObject({ settings: { modelId } });
+    for (const runtime of [true, false]) {
+      expect(await executeConfigurationRequest({ type: "get_settings", runtime })).toMatchObject({ settings: { modelId } });
+    }
+    expect(await sync("new", "account-hint")).toMatchObject({ settings: { apiKey: "new", modelId } });
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({ data: [{ id: "first" }, { id: modelId }] }));
+    expect((await listConfiguredModels({ baseUrl: baseUrl + "/" })).modelId).toBe(modelId);
+    fetch.mockImplementation(async () => Response.json({ data: [{ id: "first" }] }));
+    expect((await listConfiguredModels({})).modelId).toBe("first");
+    expect((await listConfiguredModels({ provider: "custom", baseUrl })).modelId).toBe("");
+    expect(read()).not.toHaveProperty("modelId");
+    fetch.mockClear();
+    expect(await listConfiguredModels({ baseUrl: "https://other.test/v1" })).toMatchObject({ models: [], error: "LLM Key is required" });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  it('advertises runtime thinking levels and saves only supported model/depth pairs atomically', async () => {
+    write({ provider: 'hedgehog', apiKey: 'key', modelId: 'qwen3.8-flash', thinkingLevel: 'low', audit: { provider: 'close' } });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ data: [{ id: 'qwen3.8-flash' }, { id: 'plain-model' }] })));
+    expect((await listConfiguredModels({})).models).toMatchObject([
+      { id: 'qwen3.8-flash', thinkingLevels: ['off', 'minimal', 'low', 'medium', 'high'] },
+      { id: 'plain-model', thinkingLevels: ['off'] },
+    ]);
+    await executeConfigurationRequest({ type: 'save_settings', settings: { modelId: 'qwen3.8-flash', thinkingLevel: 'high' } });
+    expect(read()).not.toHaveProperty('modelId');
+    expect(read()).toMatchObject({ thinkingLevel: 'high', apiKey: 'key', audit: { provider: 'close' } });
+    for (const settings of [{ modelId: 'plain-model', thinkingLevel: 'high' }, { thinkingLevel: 'invalid' }]) {
+      await expect(executeConfigurationRequest({ type: 'save_settings', settings })).rejects.toThrow('当前模型不支持该思考深度');
+      expect(read()).not.toHaveProperty('modelId');
+      expect(read().thinkingLevel).toBe('high');
+    }
+    await executeConfigurationRequest({ type: 'save_settings', settings: { modelId: 'plain-model', thinkingLevel: 'off' } });
+    expect(read()).toMatchObject({ modelId: 'plain-model', thinkingLevel: 'off' });
+  });
+  it('preserves an unchanged depth when a full form is saved after a model-only change', async () => {
+    write({ provider: 'hedgehog', apiKey: 'key', modelId: 'qwen3.8-flash', thinkingLevel: 'low' });
+    await executeConfigurationRequest({ type: 'save_settings', settings: { modelId: 'unknown-model' } });
+    const settings = (await executeConfigurationRequest({ type: 'get_settings' })).settings as Record<string, unknown>;
+    expect(settings).toMatchObject({ modelId: 'unknown-model', thinkingLevel: 'low' });
+    await executeConfigurationRequest({ type: 'save_settings', settings: { ...settings, compaction: { autoCompactThreshold: 0.7 } } });
+    expect(read()).toMatchObject({ modelId: 'unknown-model', thinkingLevel: 'low', compaction: { autoCompactThreshold: 0.7 } });
+
+    const unchanged = read();
+    for (const patch of [{ thinkingLevel: 'high' }, { modelId: 'another-unknown' }, { provider: 'custom' }]) {
+      await expect(executeConfigurationRequest({ type: 'save_settings', settings: { ...unchanged, ...patch } }))
+        .rejects.toThrow('当前模型不支持该思考深度');
+      expect(read()).toEqual(unchanged);
+    }
+  });
   it('does not seed disabled development Skills or change their saved preferences', async () => {
     const path = join(systemDir, 'skills_config.json');
     writeFileSync(path, JSON.stringify({'hedgehog-news-reports': {'api-key':'unchanged',isLongTaskSpecific:true},'hedgehog-other':{},personal:{'api-key':'personal'}}));
@@ -68,7 +124,7 @@ describe("shared LLM configuration boundaries", () => {
     await executeConfigurationRequest({ type: "save_settings", settings: { audit: { provider: "hedgehog", modelId: "new" } } });
     expect(read().audit).toMatchObject({ provider: "hedgehog", apiKey: "managed", modelId: "new", baseUrl: "", maxIterations: 0 });
     await executeConfigurationRequest({ type: "save_settings", settings: { audit: {} } });
-    expect(read().audit).toEqual({});
+    expect(read().audit).toBeUndefined();
   });
 
   it("uses the active provider key for model discovery and does not restore an explicitly cleared key", async () => {
@@ -79,6 +135,9 @@ describe("shared LLM configuration boundaries", () => {
     fetch.mockClear();
     expect(await listConfiguredModels({ apiKey: "" })).toMatchObject({ models: [], error: "LLM Key is required" });
     write({ provider: "hedgehog", apiKey: "", providerApiKeys: { hedgehog: "stale-cache" } });
+    expect(await listConfiguredModels({})).toMatchObject({ models: [], error: "LLM Key is required" });
+    write({ provider: "hedgehog", baseUrl: "https://other.test/v1", providerApiKeys: { hedgehog: "managed" },
+      providerBaseUrls: { hedgehog: "https://bound.test/v1" } });
     expect(await listConfiguredModels({})).toMatchObject({ models: [], error: "LLM Key is required" });
     expect(fetch).not.toHaveBeenCalled();
   });

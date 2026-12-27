@@ -117,7 +117,20 @@ try {
 
   // A fresh default user needs neither a mapping nor an explicit workspace.
   const rpc = launch(['dist/bin/hogagent.js', '--mode', 'rpc', '--user', 'default', '--session', 'readme-rpc']);
-  await until(() => rpc.events.find(event => event.type === 'ready'), 'RPC ready');
+  const ready = await until(() => rpc.events.find(event => event.type === 'ready'), 'RPC ready');
+  assert.deepEqual([...ready.capabilities.installed_skills].sort(),
+    ['doc-convert', 'gen-chart', 'gen-ppt', 'skill-creator', 'table-convert']);
+  const localSkill = join(system, 'workspace', '.hogagent', 'skills', 'fin-calc');
+  mkdirSync(join(localSkill, 'node_modules'), { recursive: true });
+  writeFileSync(join(localSkill, 'SKILL.md'), '---\nname: fin-calc\ndescription: Local fixture\n---\n');
+  send(rpc, { type: 'reload_config', request_id: 'skill-added' });
+  const added = await until(() => rpc.events.find(event => event.type === 'config_reloaded' && event.request_id === 'skill-added'), 'RPC Skill addition');
+  assert.deepEqual([...added.installed_skills].sort(), [...ready.capabilities.installed_skills, 'fin-calc'].sort());
+  rmSync(join(localSkill, 'SKILL.md'));
+  send(rpc, { type: 'reload_config', request_id: 'skill-removed' });
+  const removed = await until(() => rpc.events.find(event => event.type === 'config_reloaded' && event.request_id === 'skill-removed'), 'RPC Skill removal');
+  assert.deepEqual([...removed.installed_skills].sort(), [...ready.capabilities.installed_skills].sort());
+  console.log('PASS RPC optional Skill addition and removal');
   const defaultRules = readFileSync(join(system, 'workspace', 'AGENTS.md'), 'utf8');
   assert.match(defaultRules, /# HogAgent Workspace Rules\nversion: \d+\.\d+\.\d+/);
   assert.match(defaultRules, /# User Rules/);
@@ -176,7 +189,7 @@ try {
   assert.ok(page.includes(`v${manifest.version}`));
   const token = /name="hogagent-web-token" content="([^"]+)"/.exec(page)?.[1];
   assert.ok(token);
-  for (const path of ['/app.js', '/preview-vendor/chart-data.js', '/preview-vendor/markdown-document.js', '/preview-vendor/marked.js', '/preview-vendor/purify.js', '/preview-vendor/echarts.js', '/preview-vendor/katex/katex.min.js']) {
+  for (const path of ['/app.js', '/preview-vendor/chart-data.js', '/preview-vendor/markdownFence.js', '/preview-vendor/markdown-document.js', '/preview-vendor/marked.js', '/preview-vendor/purify.js', '/preview-vendor/echarts.js', '/preview-vendor/katex/katex.min.js']) {
     const response = await fetch(origin + path);
     assert.equal(response.status, 200, path);
     await response.arrayBuffer();

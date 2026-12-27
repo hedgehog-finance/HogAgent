@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import JSZip from 'jszip';
 import WebSocket from 'ws';
 import { startWebServer } from '../../src/web/server.ts';
+import { registerWorkspace } from '../../src/user-workspace.ts';
 
 vi.mock('node:fs', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs')>();
@@ -13,6 +14,40 @@ const nativeFs = await vi.importActual<typeof import('node:fs')>('node:fs');
 beforeEach(() => { vi.mocked(rmSync).mockImplementation(nativeFs.rmSync); });
 
 describe('Skill install directory boundaries', () => {
+  it('shows the active workspace copy and excludes removed Skills from Web and ready lists', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'hog-skill-list-'));
+    const workspace = join(root, 'workspace');
+    const project = join(root, 'project');
+    vi.stubEnv('HOGAGENT_USER_DIR', join(root, 'system'));
+    vi.stubEnv('HOGAGENT_PROJECT_ROOT', project);
+    mkdirSync(join(project, 'skills', 'fin-calc', 'node_modules'), { recursive: true });
+    for (const [directory, version] of [[join(project, 'skills'), '1.0.0'], [join(workspace, '.hogagent/skills'), '2.0.0']] as const) {
+      mkdirSync(join(directory, 'demo'), { recursive: true });
+      writeFileSync(join(directory, 'demo', 'SKILL.md'), `---\nname: sample\ndescription: Test\nversion: ${version}\n---\n`);
+    }
+    const server = await startWebServer({ port: 0, defaultWorkspace: workspace, hogagentPath: join(root, 'unused.mjs') });
+    const base = `http://127.0.0.1:${server.port}`;
+    let socket: WebSocket | undefined;
+    try {
+      const html = await (await fetch(base)).text();
+      const token = html.match(/<meta name="hogagent-web-token" content="([^"]+)">/)![1];
+      const response = await fetch(`${base}/api/skills`, { headers: { Authorization: `Bearer ${token}` } });
+      expect(await response.json()).toEqual({ skills: [{ name: 'demo', description: 'Test', version: '2.0.0', scope: 'user' }] });
+      socket = new WebSocket(`ws://127.0.0.1:${server.port}/?token=${encodeURIComponent(token)}`, { origin: base });
+      let installed: string[] | undefined;
+      socket.on('message', data => {
+        const { event } = JSON.parse(String(data));
+        if (event?._serverInit) installed = event.capabilities.installed_skills;
+      });
+      await vi.waitFor(() => expect(installed).toEqual(['sample']));
+    } finally {
+      socket?.terminate();
+      await server.shutdown();
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('rejects root-like names and preserves unrelated temporary-looking Skills during ZIP updates', async () => {
     const root = mkdtempSync(join(tmpdir(), 'hog-skill-install-'));
     const previousUserDir = process.env.HOGAGENT_USER_DIR;
@@ -24,7 +59,7 @@ describe('Skill install directory boundaries', () => {
       const html = await (await fetch(base)).text();
       const token = html.match(/<meta name="hogagent-web-token" content="([^"]+)">/)![1];
       const authorization = { Authorization: `Bearer ${token}` };
-      for (const name of ['.', '..', 'demo.']) {
+      for (const name of ['.', '..', 'demo.', '.demo.tmp-Abc123', '.demo.bak-123-1234567890']) {
         const response = await fetch(`${base}/api/skills/install`, {
           method: 'POST', headers: { ...authorization, 'Content-Type': 'application/json' },
           body: JSON.stringify({ source: 'git', url: 'https://invalid.example/demo.git', name }),
@@ -69,7 +104,7 @@ describe('Skill install directory boundaries', () => {
     }
   });
 
-  it('persists the long-task flag as a boolean and broadcasts the existing reload command', async () => {
+  it('sets and clears the long-task override and broadcasts the existing reload command', async () => {
     const root = mkdtempSync(join(tmpdir(), 'hog-skill-config-'));
     const previousUserDir = process.env.HOGAGENT_USER_DIR;
     process.env.HOGAGENT_USER_DIR = join(root, 'system');
@@ -96,12 +131,31 @@ describe('Skill install directory boundaries', () => {
       socket.on('message', data => received.push(JSON.parse(String(data))));
       await new Promise<void>((resolve, reject) => { socket!.once('open', resolve); socket!.once('error', reject); });
 
+      const other = join(root, 'other-workspace');
+      registerWorkspace('other', other);
+      const zip = new JSZip();
+      zip.file('SKILL.md', '---\nname: demo\ndescription: Test\nversion: 1.0.0\n---\n');
+      const form = new FormData();
+      form.set('file', new Blob([await zip.generateAsync({ type: 'arraybuffer' })]), 'demo.zip');
+      const upload = (user: string) => fetch(`${base}/api/skills/install?user=${user}&scope=user`, {
+        method: 'POST', headers: authorization, body: form,
+      });
+      const reloads = () => received.filter(message => message.event?.type === 'config_reloaded').length;
+      expect((await upload('other')).status).toBe(200);
+      expect(existsSync(join(other, '.hogagent/skills/demo/SKILL.md'))).toBe(true);
+      expect(existsSync(join(workspace, '.hogagent/skills/demo/SKILL.md'))).toBe(false);
+      expect((await upload('default')).status).toBe(200);
+      await vi.waitFor(() => expect(reloads()).toBe(1));
+      expect((await fetch(`${base}/api/skills/demo?user=default&scope=user`, { method: 'DELETE', headers: authorization })).status).toBe(200);
+      await vi.waitFor(() => expect(reloads()).toBe(2));
+      expect(existsSync(join(other, '.hogagent/skills/demo/SKILL.md'))).toBe(true);
+
       const saved = await fetch(`${base}/api/skills/report/config?user=default`, {
         method: 'PUT', headers: { ...authorization, 'Content-Type': 'application/json' },
         body: JSON.stringify({ config: { isLongTaskSpecific: true } }),
       });
       expect(saved.status).toBe(200);
-      await vi.waitFor(() => expect(received.some(message => message.event?.type === 'config_reloaded')).toBe(true));
+      await vi.waitFor(() => expect(reloads()).toBe(3));
       expect(JSON.parse(readFileSync(join(root, 'system', 'skills_config.json'), 'utf8')))
         .toEqual({ report: { isLongTaskSpecific: true } });
 
@@ -139,8 +193,10 @@ describe('Skill install directory boundaries', () => {
       });
       expect(isolated.status).toBe(200);
       await vi.waitFor(() => expect(secondReceived.some(message => message.event?.type === 'config_reloaded')).toBe(true));
-      expect(JSON.parse(readFileSync(join(root, 'system', 'skills_config.json'), 'utf8')))
-        .toEqual({ report: { isLongTaskSpecific: false } });
+      // Returning to the default clears the override and the otherwise empty entry.
+      expect(JSON.parse(readFileSync(join(root, 'system', 'skills_config.json'), 'utf8'))).toEqual({});
+      const readBack = await fetch(`${base}/api/skills/report/config?user=default`, { headers: authorization });
+      expect(await readBack.json()).toEqual({ config: {} });
     } finally {
       socket?.close();
       secondSocket?.close();

@@ -113,6 +113,14 @@ describe("maybeAutoCompact", () => {
     expect(run).toHaveBeenCalledOnce();
   });
 
+  it("rechecks an unchanged branch when a larger pending prompt exceeds capacity", async () => {
+    const run = vi.fn(async () => ({ status: "skipped" }));
+    const deps = makeDeps(run);
+    await maybeAutoCompact(deps, { nextPrompt: "short" });
+    await expect(maybeAutoCompact(deps, { nextPrompt: "x".repeat(8000) })).rejects.toThrow(/remains too large/i);
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
   it("does not arm compaction when abort arrives during the branch read", async () => {
     let resolveBranch!: (entries: unknown[]) => void;
     let aborted = false;

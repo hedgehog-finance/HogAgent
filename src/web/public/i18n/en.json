@@ -1,4 +1,17 @@
 {
+  "groups": {
+    "create": "+ New group",
+    "rename": "Rename group",
+    "delete": "Delete group",
+    "move": "Move to group",
+    "none": "Ungrouped",
+    "keep": "Sessions will be kept and moved to Ungrouped.",
+    "cancel": "Cancel",
+    "save": "Confirm",
+    "saving": "Saving…",
+    "invalid": "Enter a unique group name (1–80 characters).",
+    "failed": "Could not save. Refresh the session list and try again."
+  },
   "nav": {
     "chat": "Chat",
     "skills": "Skills",
@@ -144,10 +157,6 @@
     "compressThresholdHint": "Tool results exceeding this token count are auto-compressed. Default: 5000.",
     "subagentMaxTurns": "Sub-Agent Max Turns",
     "subagentMaxTurnsHint": "Maximum LLM turns before sub-agent is force-stopped. Default: 50.",
-    "memoryEnabled": "Persistent Memory",
-    "memoryEnabledHint": "Enable cross-session memory via Gateway KB MCP Server. Registers memory_save / memory_search tools. Takes effect on next session.",
-    "memoryMcpKbUrl": "Memory MCP Server URL",
-    "memoryMcpKbUrlHint": "Gateway KB MCP Server endpoint. Auto-filled by Gateway; leave as-is unless customized.",
     "showCacheStats": "Show Cache Statistics",
     "showCacheStatsHint": "Display cache_read/cache_write token counts in LLM usage info."
   },
@@ -286,7 +295,7 @@
     "validJsonRequired": "must be valid JSON"
   },
   "logo": {
-    "subtitle": "Financial Research Agent"
+    "subtitle": "General-purpose AI Agent"
   },
   "commands": {
     "title": "Available Commands",

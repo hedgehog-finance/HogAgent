@@ -1,5 +1,8 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentHarness } from "./vendor/agent/harness/agent-harness.ts";
 import type { AgentTool } from "./vendor/agent/types.ts";
+
+type HarnessTarget = AgentHarness | (() => AgentHarness);
 
 export type AgentToolSource = "builtin" | "custom" | "extension" | "external_mcp";
 
@@ -38,6 +41,8 @@ export function isTopLevelOnlyTool(tool: AgentTool): boolean {
  */
 export class AgentToolRegistry {
   private readonly entries = new Map<string, RegisteredAgentTool>();
+  private harnessUpdates: Promise<void> = Promise.resolve();
+  private readonly updateScope = new AsyncLocalStorage<{ active: boolean }>();
 
   constructor(initial: Array<{ tool: AgentTool; registration: AgentToolRegistration }> = []) {
     for (const entry of initial) this.register(entry.tool, entry.registration);
@@ -83,21 +88,52 @@ export class AgentToolRegistry {
   }
 
   /** Register a related group in one Harness update, keeping existing scoped subsets. */
-  async registerOnHarness(harness: AgentHarness, tools: readonly AgentTool[], registration: AgentToolRegistration): Promise<void> {
+  async registerOnHarness(harness: HarnessTarget, tools: readonly AgentTool[], registration: AgentToolRegistration): Promise<void> {
     await this.updateHarness(harness, () => {
       for (const tool of tools) this.register(tool, registration);
     }, true);
   }
 
   /** Remove a related group through the same transaction used for registration. */
-  async unregisterFromHarness(harness: AgentHarness, names: readonly string[]): Promise<void> {
-    if (!names.some(name => this.entries.has(name))) return;
+  async unregisterFromHarness(harness: HarnessTarget, names: readonly string[]): Promise<void> {
     await this.updateHarness(harness, () => {
       for (const name of names) this.entries.delete(name);
     });
   }
 
-  private async updateHarness(harness: AgentHarness, update: () => void, activateNewTools = false): Promise<void> {
+  /** Serialize tool writes and session publication. Callbacks must not re-enter this queue. */
+  withStableTools<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.updateScope.getStore()?.active) {
+      return Promise.reject(new Error("Reentrant tool-registry update from an awaited callback is not supported; perform tool changes after the current update settles"));
+    }
+    const result = this.harnessUpdates.then(() => {
+      const scope = { active: true };
+      return this.updateScope.run(scope, async () => {
+        try { return await operation(); }
+        finally { scope.active = false; }
+      });
+    });
+    this.harnessUpdates = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  /** Undefined selects the full current registry; explicit names retain a scoped subset. */
+  setActiveTools(target: HarnessTarget, names?: readonly string[]): Promise<void> {
+    return this.withStableTools(async () => {
+      const harness = typeof target === "function" ? target() : target;
+      const available = new Set(harness.getTools().map(tool => tool.name));
+      await harness.setActiveTools((names ?? this.namesTopLevel()).filter(name => available.has(name)));
+    });
+  }
+
+  private updateHarness(target: HarnessTarget, update: () => void, activateNewTools = false): Promise<void> {
+    // Resolve the live Harness only when this transaction owns the queue.
+    return this.withStableTools(() => this.applyHarnessUpdate(
+      typeof target === "function" ? target() : target, update, activateNewTools,
+    ));
+  }
+
+  private async applyHarnessUpdate(harness: AgentHarness, update: () => void, activateNewTools: boolean): Promise<void> {
     const previousEntries = new Map(this.entries);
     const previousTools = harness.getTools();
     const previousActiveNames = harness.getActiveTools().map(tool => tool.name);
@@ -108,7 +144,15 @@ export class AgentToolRegistry {
     };
     try {
       update();
-      await this.syncHarness(harness, activateNewTools);
+      const nextEntries = new Map(this.entries);
+      const tools = this.snapshotTopLevel();
+      // Readers (including isolated Sub-Agents) see only committed definitions
+      // while the Harness session write is pending.
+      this.entries.clear();
+      for (const [name, entry] of previousEntries) this.entries.set(name, entry);
+      await this.syncHarness(harness, tools, activateNewTools);
+      this.entries.clear();
+      for (const [name, entry] of nextEntries) this.entries.set(name, entry);
     } catch (error) {
       this.entries.clear();
       for (const [name, entry] of previousEntries) this.entries.set(name, entry);
@@ -127,14 +171,13 @@ export class AgentToolRegistry {
   }
 
   /** Synchronize one Harness while preserving its currently active subset. */
-  async syncHarness(harness: AgentHarness, activateNewTools = false): Promise<void> {
+  private async syncHarness(harness: AgentHarness, tools: AgentTool[], activateNewTools: boolean): Promise<void> {
     const previousToolNames = harness.getTools().map((tool) => tool.name);
     const previousActiveNames = new Set(harness.getActiveTools().map((tool) => tool.name));
     // A newly registered extension tool should become active only when the
     // Harness previously had its complete tool set active. This keeps the
     // intentionally empty Quick-mode set (and any other scoped subset) empty.
     const wasCompleteSetActive = previousToolNames.every((name) => previousActiveNames.has(name));
-    const tools = this.snapshotTopLevel();
     const validNames = new Set(tools.map((tool) => tool.name));
     const activeNames = [...previousActiveNames]
       .filter((name) => validNames.has(name));

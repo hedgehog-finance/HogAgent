@@ -22,6 +22,21 @@ Gateway 对配置请求串行调用，模型查询独立异步执行；配置请
 | `sync_credentials` | 可选 `llm: { apiKey, provider?, model?, baseUrl? }`、`apiKey`、`workspace` | `{ settings }` |
 | `get_skill_config` | `name` | `{ config }` |
 | `configure_skill` | `name`、`config` | `{ ok: true }` |
+| `get_search_settings` | 无 | `{ search }`：服务商、配置完整性及脱敏表单，不返回 Key |
+| `save_search_settings` | `search: { provider, fields }` | `{ search }`：保存当前搜索服务商与字段，省略 Key 保留原值 |
+| `get_automation` | 无 | `{ automation, status }`：持久配置及安装快照 |
+| `save_automation` | `automation: { enabled, headless?, consentVersion? }`、宿主提供的 `userId` | `{ automation, status }`：首次启用自动安装 |
+| `check_automation` | 无 | `{ automation, status }`：重新检测桌面及权限 |
+| `repair_automation` | 无 | `{ automation, status }`：重试固定版本安装 |
+| `request_automation_permissions` | 无 | `{ automation, status }`：可信终端点击触发 macOS 官方权限引导；不自动授予权限，完成后重新检查 |
+
+快照新增可选 `setup: {host, platform, consentVersion, steps, canRequestPermissions}`，统一描述执行主机与系统步骤；可选 `setupRequest: {requestId, sessionId, runId, target}` 为当前会话的引导请求，不是授权。静态管理 GET 不包含会话请求，也不代替环境检测。Gateway 的只读 `get_automation` 不等待安装写队列；写操作继续串行。
+
+搜索配置复用 `search_settings.json`；`get_search_settings` 不等待写队列、不触发网络探测。`fields` 仅接受 `api_key` 及所选服务商的既有参数，空值清除该字段，省略保持原值；切换服务商不借用旧 Key。返回的 `providers[].fields` 不含 `api_key`。Gateway 在显式读取／保存后只通知 `reset_search_cache`，不重载 Skill/MCP；其终端响应附带 `runtimeSynced`，通知失败不把已保存配置误报为保存失败，显式读取可重试通知。任务按需引导、会话快照和继续规则见[网络搜索设置](web-search-setup.md)。
+
+电脑自动操作配置仍存储在 `hogagent.json` 的 `automation` 字段。首次启用或重新启用必须携带告知版本 `2026-11-02`；HogAgent记录启用用户、主机和时间，不接受客户端自行填写同意记录。默认关闭，已有手工 MCP 配置不迁移。安装与修复需要较长超时，Gateway 对这两类操作单独延长配置子进程超时，其他配置操作保持既有期限。安装错误保留启用意图并返回 `status.installation.error`，能力不因启用开关自动变为可用。
+
+运行状态沿用 `capabilities.automation`，包含 `enabled/preferred/paymentPolicy/desktop/browser/installation/pending/recovery`。`desktop` 与 `browser` 独立报告实际状态，未知默认不可用。Hog WebUI的管理响应为 `automation_status { automation: status, config: automation, request_id, pending }`，进度期间 `pending: true`，完成后为 `false`；错误为 `automation_error`。`paymentPolicy` 为 `conversation`，会话 `pending` 为空；旧 `respond_interaction` 返回确认已失效。付款授权改由用户对话软约束实现，不从旧日志或旧卡片恢复。
 
 `refresh_models` 复用 `model-updater.ts`，同会话内 `refresh_models` RPC 共用 `listConfiguredModels`。显式请求 Key 优先（空字符串表示无凭据，不回退）；省略时优先使用共享配置的当前主 Key，再使用对应 `providerApiKeys`。Hedgehog 缺少 LLM Key 时直接返回配置错误，不发送无认证的模型请求。Hedgehog `/api/llm/**`（包括模型 ID 列表）使用 LLM Key；数据 API Key 不参与该请求。显式 Base URL 优先，保持自定义代理的路由。
 
@@ -35,6 +50,10 @@ Gateway 对配置请求串行调用，模型查询独立异步执行；配置请
 
 ## 已运行进程
 
+运行时保存完成的 `settings_saved` 携带已保存的 `thinkingLevel`（有配置值时），经 Gateway 映射为 `config_reloaded` 后供 web2 校正底栏；使用持久化偏好，不把 quick 临时覆盖作为用户设置回传。
+
+模型目录 `refresh_models` 的每个模型项提供 `thinkingLevels`，由运行时相同的模型转换和 `getSupportedThinkingLevels` 计算，供 Gateway／web2 的思考深度滑杆使用。`save_settings` 收到显式 `thinkingLevel` 且合并后的 Provider、模型或深度发生变化时，先验证目标模型支持该值，再一起原子保存；不支持时拒绝整次保存。只修改模型而不传深度时保留原偏好；随后全量回传相同 Provider、模型与深度时也保留该值，避免切到未知模型后，重新打开设置保存搜索／系统等无关配置被旧偏好阻断。改变模型、Provider 或深度并显式传入不支持的档位仍会被拒绝。Gateway 含深度的快捷设置复用 `apply_llm_settings`，在下一轮前一起更新模型和深度，quick 的临时覆盖保持原规则。
+
 此接口负责持久化。Gateway 对已连接的 HogAgent 仍发送现有 `save_settings` / `set_model` / `reload_config` RPC，由 FIFO 在安全边界应用。Gateway 的 `save_settings` 带 `reloadPersistedLlm: true`，在命令实际执行时读取最新共享文件并只更新内存，不再把排队的旧快照写回文件。若通知中的凭据与文件已不同则报错，要求重新应用或重启，避免旧账号进程读入新账号的 Key。配置子进程启动前还会核对同步请求所属账号，拒绝切换账号后才执行的旧账号写入；连接阶段显式传入本次解析出的安装目录，Skill 同步必须等待写入完成后才返回。API Key 更新还同步连接池和后续进程环境；不重放结果不确定的调用。跨账号切换及自动替换 LLM Key 沿用 Gateway 重启边界。
 
 独立 WebUI 与托管 HogAgent 共享文件；已运行的独立 WebUI 在账号或 Key 改变后需重启。文件共享不提供多个账号并发写同一配置目录的隔离，也不自动热切换无关进程。
@@ -44,3 +63,9 @@ Gateway 对配置请求串行调用，模型查询独立异步执行；配置请
 模型能力、两个上传入口、原生图片／视频、队列及审核协议见[多模态输入](multimodal-input.md)。旧附件默认普通文件；只有显式媒体用途才将内容传入模型。
 
 Hedgehog 的 `/model/info` 是部署能力依据：请求失败时将此次目录中的模型收敛为文本输入，不保留 `/models` 中未经核实的媒体声明。同名部署取能力交集；配置及 OpenRouter 的模态字段必须是数组，异常字符串不能开启图片或视频。
+
+WebUI 按 request_id 区分配置响应与会话快照；仅接收当前操作或当前查询的响应。管理回复不会设置会话已同步，也不提供支付批准依据。新的 Run 撤销 setupRequest 时通过原 automation_status 发布空请求状态，消费端据此撤销继续入口。
+
+Long-term memory no longer uses a bundled extension or legacy memory URL/toggle configuration. Gateway owns the unified hog-gateway-tools/General MCP route and durable automatic capture; see [memory contract](skills.md#unified-long-term-memory-skill).
+
+`getSystemConfigSnapshot` omits legacy native-memory fields even if they remain on disk. `save_settings.systemConfig` rejects `memoryEnabled`, `memoryMcpKbUrl`, and `memory` before any persistence; an outdated WebUI must refresh rather than report a successful no-op. Other system and LLM patches retain their existing behavior.

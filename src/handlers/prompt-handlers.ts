@@ -1,5 +1,8 @@
+import { beginSessionAbort } from "../session-transition-state.ts";
 import { randomUUID } from "node:crypto";
 import { mediaScope, activeMediaScopes, mediaMessage, getMediaMessages, isUnboundMediaMessage, retryableMediaMessage, modelMediaCapabilities } from "../media/context.ts";
+import { getAutomationRuntime } from '../automation/runtime.ts';
+import { getSearchSetupRuntime } from '../search-setup.ts';
 import { mediaAttachments, assertMediaCapabilities, freezeMediaAttachments } from "../media/media-input.ts";
 import { beginInstructionSnapshot, endInstructionSnapshot } from "../instruction-snapshot.ts";
 import { resolveGatewayProject } from "../gateway-project.ts";
@@ -26,6 +29,7 @@ import {
   resumeOrchestrationWithUserAnswer,
   hasIncompleteOrchestration,
   readOrchestrationState,
+  persistClarificationState,
   resumeInterruptedOrchestration,
   resolveResumeGroupIndex,
   clearOrchestrationState,
@@ -49,6 +53,7 @@ import {
   setInternalMode,
   setMainTurnStarted,
   setAbortRequested,
+  setHarnessFinalizationDeferred,
   isAbortRequested,
   getPendingPrePlanningClarification,
   setPendingPrePlanningClarification,
@@ -88,7 +93,7 @@ export function createPromptHandlers(deps: HandlerDeps, state: HandlerMutableSta
   const { harnessRef, config, toolRegistry, allSkills, skillsConfig, executionEnv } = deps;
   const standaloneProjectDir = config.projectDir;
 
-  const activateTopLevelTools = () => harnessRef.current.setActiveTools(toolRegistry.namesTopLevel());
+  const activateTopLevelTools = () => toolRegistry.setActiveTools(() => harnessRef.current);
 
   async function setExplicitCache(enabled: boolean): Promise<void> {
     const current = harnessRef.current.getModel();
@@ -98,9 +103,9 @@ export function createPromptHandlers(deps: HandlerDeps, state: HandlerMutableSta
 
   /** One fail-closed entry point for every direct main-session prompt. */
   async function promptWithContextCapacity(text: string): Promise<void> {
-    if (isAbortRequested()) return;
+    if (isAbortRequested()) throw new OrchestrationAbortedError();
     await maybeAutoCompact(deps, { nextPrompt: text });
-    if (isAbortRequested()) return;
+    if (isAbortRequested()) throw new OrchestrationAbortedError();
     await harnessRef.current.prompt(text);
   }
 
@@ -111,6 +116,7 @@ export function createPromptHandlers(deps: HandlerDeps, state: HandlerMutableSta
     const session = deps.sessionRef.current;
     return {
       mainHarness,
+      toolRegistry,
       auditModelObj: deps.auditModelObjRef.value!,
       auditConfig: {
         ...config.auditModel!,
@@ -158,14 +164,12 @@ export function createPromptHandlers(deps: HandlerDeps, state: HandlerMutableSta
 
     // --- Check if resuming from mid-execution clarification ([ASK_USER]) ---
     if (hasPendingOrchestration()) {
-      // A "[Continue Task]" dispatch is a control command, never a clarification
-      // answer: drop the template text and resume under a "no more questions,
-      // just execute" directive, with further [ASK_USER] suspensions suppressed
-      // for the rest of this orchestration.
+      // Keep an explicit user reply inside the continuation envelope. The envelope
+      // itself and automatic recovery text never grant authorization.
       if (isTaskContinuationMessage(currentText)) {
         forceNoFurtherClarification();
         await resumeOrchestrationWithUserAnswer(
-          "[Continuation Directive]\nThe user chose to continue without answering the clarification question. Do not ask any further clarification questions — complete the current group using reasonable assumptions for any missing details.",
+          extractContinuationUserDirective(currentText) || "[Continuation Directive]\nThe user chose to continue without answering the clarification question. Skip optional clarification; this continuation does not supply missing authorization. Ask and wait when authorization is required; otherwise complete the current group using reasonable assumptions for any missing details.",
           createOrchestrationContext(emitEvent),
         );
       } else {
@@ -180,7 +184,7 @@ export function createPromptHandlers(deps: HandlerDeps, state: HandlerMutableSta
     // below takes over exactly as after a crash/restart.
     tryRestoreArchivedOrchestration(currentText, config.sessionTaskDir);
     const isContinuationDispatch = isTaskContinuationMessage(currentText);
-    if (hasIncompleteOrchestration(config.sessionTaskDir)) {
+    if (hasIncompleteOrchestration(config.sessionTaskDir) && !getPendingPrePlanningClarification()) {
       // The current message only requests recovery; it is never replayed as a
       // second task after recovery completes.
       setBufferedUserMessage(null);
@@ -226,11 +230,9 @@ export function createPromptHandlers(deps: HandlerDeps, state: HandlerMutableSta
     // --- Check if resuming from pre-planning clarification ---
     const pendingClarification = getPendingPrePlanningClarification();
     if (pendingClarification) {
-      // A "[Continue Task]" dispatch is a control command, never a clarification
-      // answer: drop the template text entirely and proceed with the ORIGINAL
-      // request as if the user had said "stop asking, just execute" — the marker
-      // wording must not leak into the re-classification prompt.
+      // Drop the continuation envelope, retaining an explicit user reply if present.
       const continuationOverride = isContinuationDispatch;
+      const continuationAnswer = continuationOverride ? extractContinuationUserDirective(currentText) : currentText;
       setPendingPrePlanningClarification(null);
 
       // Re-classify intent with user's clarification answers
@@ -240,9 +242,9 @@ export function createPromptHandlers(deps: HandlerDeps, state: HandlerMutableSta
           ? "[Long Task] Continuation requested before planning — skipping clarification and proceeding directly..."
           : "[Long Task] Re-analyzing intent with your answers...",
       });
-      const augmentedMessage = continuationOverride
-        ? `${pendingClarification.originalMessage}\n\n[Continuation Directive]\nThe user chose to continue without answering the clarification questions. Do not ask any further clarification questions — proceed directly to planning and execution using reasonable assumptions for any missing details.`
-        : `${pendingClarification.originalMessage}\n\n[My answers to your clarification questions]\n${currentText}`;
+      const augmentedMessage = continuationOverride && !continuationAnswer
+        ? `${pendingClarification.originalMessage}\n\n[Continuation Directive]\nThe user chose to continue without answering the clarification questions. Skip optional clarification; this continuation does not supply missing authorization. Ask and wait when authorization is required; otherwise proceed directly to planning and execution using reasonable assumptions for any missing details.`
+        : `${pendingClarification.originalMessage}\n\n[My answers to your clarification questions]\n${continuationAnswer}`;
       const conversationHistory = await buildConversationHistory(deps.sessionRef);
       let classification = await classifyIntent(
         deps.auditModelObjRef.value!, resolveLlmApiKey(config.auditModel!.provider, config.auditModel!.apiKey), augmentedMessage, config.workspaceDir, executionEnv, emitEvent, conversationHistory, config.sessionTaskDir, deps.llmTracking, config.projectDir, deps.runtimeContext.getSnapshot()
@@ -253,12 +255,11 @@ export function createPromptHandlers(deps: HandlerDeps, state: HandlerMutableSta
         throw new OrchestrationAbortedError();
       }
 
-      // A continuation dispatch demands "no more questions, just execute": force
-      // skipClarification on so neither a second pre-planning question round nor
-      // any mid-execution [ASK_USER] suspension can re-open clarification.
+      // Skip optional clarification after a continuation, never required authorization.
       if (continuationOverride && !classification.skipClarification) {
         classification = { ...classification, skipClarification: true };
       }
+      clearOrchestrationState(config.sessionTaskDir);
 
       writeModeMetadata(config.sessionTaskDir, {
         mode: "long_task",
@@ -330,20 +331,21 @@ export function createPromptHandlers(deps: HandlerDeps, state: HandlerMutableSta
       const header = "\u2753 Before I begin, I need to clarify a few things:\n\n";
       const questionsText = classification.clarificationQuestions.map((q, i) => `${i + 1}. ${q}`).join("\n");
       const fullText = header + questionsText;
+      const orchCtx = createOrchestrationContext(emitEvent);
+      persistClarificationState(classification, orchCtx, '', questionsText);
 
       // Emit as a proper chat bubble (message_start + message_update + message_end)
       emitEvent({ type: "message_start", role: "assistant" } as any);
       emitEvent({ type: "message_update", role: "assistant", delta: fullText } as any);
       emitEvent({ type: "message_end" } as any);
-      // Signal agent turn complete so frontend re-enables the send button
-      emitEvent({ type: "agent_end", message_count: 1 } as any);
-
       // Save state for when user responds
       setPendingPrePlanningClarification({
         originalMessage: currentText,
         classification,
         conversationHistory,
       });
+      emitEvent({ type: "turn_end", has_tool_results: false, content: fullText, reason: "waiting_for_user" } as any);
+      emitEvent({ type: "agent_end", message_count: 1, reason: "waiting_for_user" } as any);
 
       return { started: true };
     }
@@ -438,6 +440,8 @@ export function createPromptHandlers(deps: HandlerDeps, state: HandlerMutableSta
   // Harness queues survive model failures. Controls belong to one Prompt Run,
   // so any unconsumed entries must be cleared before admitting another Prompt.
   let controlledPromptRunId: string | undefined;
+  let abortSettled: Promise<void> = Promise.resolve();
+  let abortEpoch = 0;
 
   async function onPrompt(command: RpcCommand): Promise<void> {
     // Validate routing fields before switching sessions or clearing pending work.
@@ -455,6 +459,10 @@ export function createPromptHandlers(deps: HandlerDeps, state: HandlerMutableSta
       emitEvent({ type: "agent_end", reason: "error", error: invalidInput });
       return;
     }
+    // Immediate abort bypasses the RPC queue. Its extension teardown must finish
+    // before a successor Prompt can clear the sticky flag and start new work.
+    while (abortInFlight) await abortSettled;
+    const admittedAbortEpoch = abortEpoch;
     // A new prompt means the user wants to proceed — clear any sticky abort flag
     // left over from a previous abort (the flag only applies within one turn).
     setAbortRequested(false);
@@ -470,6 +478,13 @@ export function createPromptHandlers(deps: HandlerDeps, state: HandlerMutableSta
         emitEvent({ type: "agent_end", reason: "error", error });
         return;
       }
+    }
+
+    // Session publication resets module state. Preserve cancellation that arrived
+    // while target-session I/O was still preparing that publication.
+    if (admittedAbortEpoch !== abortEpoch) {
+      emitEvent({ type: "agent_end", reason: "cancelled" });
+      return;
     }
 
     if (state.switchedSession) {
@@ -492,6 +507,8 @@ export function createPromptHandlers(deps: HandlerDeps, state: HandlerMutableSta
     // emit several internal agent_end events and execute many Harness turns; none
     // of those events owns cleanup. Only this finally boundary does.
     try {
+      getAutomationRuntime()?.startRun(text);
+      getSearchSetupRuntime()?.startRun();
       const files = await freezeMediaAttachments(command.attachments, config.workspaceDir, config.projectDir);
       assertMediaCapabilities(files, modelMediaCapabilities(harnessRef.current.getModel()));
       if ((command.mode ?? deps.currentModeRef.value) === "long_task" && deps.auditModelObjRef.value) assertMediaCapabilities(files, modelMediaCapabilities(deps.auditModelObjRef.value));
@@ -615,17 +632,17 @@ export function createPromptHandlers(deps: HandlerDeps, state: HandlerMutableSta
 
         switch (deps.currentModeRef.value) {
           case "quick": {
+            // Reassert the execution boundary on every prompt, including after
+            // tools or resources have been refreshed between Quick turns.
+            await toolRegistry.setActiveTools(() => harnessRef.current, []);
+            await harnessRef.current.setResources({ skills: [] });
+            try {
+              await setExplicitCache(false);
+            } catch (e) {
+              log.warn("Failed to disable explicit cache for quick mode", { error: e instanceof Error ? e.message : String(e) });
+            }
             // First-time setup: only when entering quick mode (not on consecutive messages)
             if (!state.quickThinkingOverride) {
-              // MUST await setActiveTools — without it, prompt() runs before activeToolNames is cleared.
-              await harnessRef.current.setActiveTools([]);
-              await harnessRef.current.setResources({ skills: [] });
-              // Disable explicit cache for quick mode (low cost-effectiveness)
-              try {
-                await setExplicitCache(false);
-              } catch (e) {
-                log.warn("Failed to disable explicit cache for quick mode", { error: e instanceof Error ? e.message : String(e) });
-              }
               // Save current thinkingLevel for restore on mode exit
               state.savedThinkingLevel = harnessRef.current.getThinkingLevel();
               state.quickThinkingOverride = true;
@@ -659,30 +676,21 @@ export function createPromptHandlers(deps: HandlerDeps, state: HandlerMutableSta
       }
       });
     } catch (err) {
-      if (err instanceof OrchestrationAbortedError) {
-        // A Long Task orchestration was aborted — unwind cleanly without an
-        // "error" event, then terminate the turn so consumers reset busy state.
-        // Two abort sources share this path and differ in checkpoint handling:
-        // - User abort (onAbort set the sticky flag): cancel the task — drop the
-        //   persisted checkpoint so the next message must NOT auto-resume it.
-        //   (onAbort already deleted it; this is a belt-and-braces cleanup.)
-        // - Shutdown abort (process exit, flag false): the task was not
-        //   cancelled — keep orchestration-state.json so the next startup can
-        //   resume from the interrupted group via hasIncompleteOrchestration.
+      if (getAutomationRuntime()?.hasHandoff()) {
+        return;
+      }
+      if (err instanceof OrchestrationAbortedError || isAbortRequested()) {
+        // The outer Prompt settles cancellation even if no Harness turn started.
+        // Long Task additionally retains explicit recovery after user cancellation
+        // and automatic recovery after a shutdown interruption.
         setInternalMode(false);
         emitEvent({ type: "internal_mode", active: false } as any);
-        // The outer Prompt owns this terminal. Clear Gateway's orchestration
-        // suppression before agent_end, including shutdown-driven cancellation.
-        emitEvent({ type: "orchestration_completed" });
-        clearPendingOrchestration();
-        const userRequested = isAbortRequested();
-        cleanupAbortedOrchestration(config.sessionTaskDir, userRequested);
-        if (userRequested) {
-          log.info("Long Task orchestration aborted by user");
-        } else {
-          log.info("Long Task orchestration interrupted by shutdown; checkpoint preserved for resume");
+        if (deps.currentModeRef.value === "long_task") {
+          emitEvent({ type: "orchestration_completed" });
+          clearPendingOrchestration();
+          cleanupAbortedOrchestration(config.sessionTaskDir, isAbortRequested());
+          emitEvent({ type: "thinking", role: "assistant", delta: "[Long Task] Task aborted" });
         }
-        emitEvent({ type: "thinking", role: "assistant", delta: "[Long Task] Task aborted" });
         emitEvent({ type: "agent_end", reason: "cancelled" });
         return;
       }
@@ -716,83 +724,79 @@ export function createPromptHandlers(deps: HandlerDeps, state: HandlerMutableSta
           log.warn("Prompt control queue cleanup hook failed", { error: String(error) });
         }
       }
+      if (getAutomationRuntime()?.consumeHandoff()) {
+        setInternalMode(false);
+        emitEvent({ type: 'internal_mode', active: false });
+        emitEvent({ type: 'orchestration_completed' });
+        setHarnessFinalizationDeferred(false);
+        emitEvent({ type: 'agent_end', reason: 'automation_handoff' });
+      }
       deps.runtimeContext.endPromptRun(promptRunId);
       endInstructionSnapshot(config.workspaceDir);
     }
   }
 
-  async function controlMedia(command: RpcCommand, text: string): Promise<string> {
-    const params = command.params as Record<string, unknown> | undefined;
-    const files = await freezeMediaAttachments(command.attachments ?? params?.attachments, config.workspaceDir, config.projectDir);
-    if (!files.length) return text;
-    assertMediaCapabilities(files, modelMediaCapabilities(harnessRef.current.getModel()));
-    if (deps.currentModeRef.value === "long_task" && deps.auditModelObjRef.value) assertMediaCapabilities(files, modelMediaCapabilities(deps.auditModelObjRef.value));
-    const scope = activeMediaScopes.get(harnessRef.current);
-    if (!scope) throw new Error("当前轮次不可追加媒体");
-    const cue = "hogagent-media-control:" + randomUUID();
-    const message = mediaMessage(files, cue, text);
-    await harnessRef.current.appendMessage(message);
-    scope.messages.push(message);
-    return text + "\n" + cue;
-  }
-
-  async function onSteer(command: RpcCommand): Promise<void> {
-    const reject = (error: string) => emitEvent({ type: "error", error, code: "CONFLICT", command_type: "steer" });
-    if (state.switchedSession) {
-      reject("Steering requires an active writable session");
-      return;
-    }
-    // Support text at top-level or nested in params (sendCommand generic path uses params nesting)
+  // Both controls share one admission boundary. Async media preparation must
+  // never move a correction into a successor Run or a replaced Harness.
+  async function queueControl(command: RpcCommand, kind: "steer" | "follow_up"): Promise<void> {
+    const reject = (error: string) => emitEvent({ type: "error", error, code: "CONFLICT", command_type: kind });
     const params = command.params as Record<string, unknown> | undefined;
     const attachments = command.attachments ?? params?.attachments;
-    const text = (command.text as string | undefined) || (params?.['text'] as string | undefined) || (Array.isArray(attachments) && attachments.some(file => file?.kind === 'image' || file?.kind === 'video') ? '请分析所附媒体。' : undefined);
-    if (!text) {
-      reject("steer command requires 'text' field");
+    const suppliedText = command.text !== undefined ? command.text : params?.text;
+    if (suppliedText !== undefined && (typeof suppliedText !== "string" || !suppliedText.trim())) {
+      reject(`${kind} requires non-empty text when provided`);
       return;
     }
+    const text = typeof suppliedText === "string" ? suppliedText
+      : Array.isArray(attachments) && attachments.some(file => file?.kind === "image" || file?.kind === "video") ? "请分析所附媒体。" : "";
+    if (!text) { reject(`${kind} requires text or media`); return; }
     const snapshot = deps.runtimeContext.getSnapshot();
-    if (isAbortRequested() || !snapshot.current_run || (command.expected_run_id !== undefined && command.expected_run_id !== snapshot.current_run.run_id)
-      || (command.session_id !== undefined && command.session_id !== snapshot.session?.session_id)) {
-      reject("The active Session or Run changed; steering was not sent");
-      return;
-    }
+    const run = snapshot.current_run;
+    const harness = harnessRef.current;
+    const scope = activeMediaScopes.get(harness);
+    const assertOwner = () => {
+      const current = deps.runtimeContext.getSnapshot();
+      if (state.switchedSession || isAbortRequested() || !run
+        || current.current_run?.prompt_run_id !== run.prompt_run_id
+        || current.session?.session_id !== snapshot.session?.session_id
+        || harnessRef.current !== harness
+        || (command.expected_run_id !== undefined && command.expected_run_id !== run.run_id)
+        || (command.session_id !== undefined && command.session_id !== snapshot.session?.session_id)) {
+        throw Object.assign(new Error("The active Session or Run changed; control was not sent"), { code: "invalid_state" });
+      }
+    };
+    let dispatchStarted = false;
     try {
-      controlledPromptRunId = snapshot.current_run.prompt_run_id;
-      await harnessRef.current.steer(await controlMedia(command, text));
-      emitEvent({ type: "steer_queued", command_type: "steer" });
+      assertOwner();
+      const files = await freezeMediaAttachments(attachments, config.workspaceDir, config.projectDir);
+      assertOwner();
+      let queuedText = text;
+      if (files.length) {
+        assertMediaCapabilities(files, modelMediaCapabilities(harness.getModel()));
+        if (deps.currentModeRef.value === "long_task" && deps.auditModelObjRef.value) assertMediaCapabilities(files, modelMediaCapabilities(deps.auditModelObjRef.value));
+        if (!scope || activeMediaScopes.get(harness) !== scope) throw new Error("当前轮次不可追加媒体");
+        const cue = "hogagent-media-control:" + randomUUID();
+        const message = mediaMessage(files, cue, text);
+        await harness.appendMessage(message);
+        assertOwner();
+        scope.messages.push(message);
+        queuedText += "\n" + cue;
+      }
+      // No await between the final ownership check and Harness queue insertion.
+      assertOwner();
+      controlledPromptRunId = run!.prompt_run_id;
+      dispatchStarted = true;
+      await (kind === "steer" ? harness.steer(queuedText) : harness.followUp(queuedText));
+      emitEvent({ type: kind === "steer" ? "steer_queued" : "follow_up_queued", command_type: kind });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      emitEvent({ type: "error", error: msg, command_type: "steer", ...((err as { code?: string })?.code === "invalid_state" ? { code: "CONFLICT" } : {}) });
+      emitEvent({ type: "error", error: err instanceof Error ? err.message : String(err), command_type: kind,
+        ...((err as { code?: string })?.code === "invalid_state" ? { code: "CONFLICT" }
+          : !dispatchStarted ? { code: "INVALID_INPUT" } : {}) });
     }
   }
 
-  async function onFollowUp(command: RpcCommand): Promise<void> {
-    if (state.switchedSession) {
-      emitEvent({ type: "error", error: "Currently in read-only historical session mode. Please click \"New Session\" before sending messages" });
-      return;
-    }
-    // Support text at top-level or nested in params (sendCommand generic path uses params nesting)
-    const params = command.params as Record<string, unknown> | undefined;
-    const attachments = command.attachments ?? params?.attachments;
-    const text = (command.text as string | undefined) || (params?.['text'] as string | undefined) || (Array.isArray(attachments) && attachments.some(file => file?.kind === 'image' || file?.kind === 'video') ? '请分析所附媒体。' : undefined);
-    if (!text) {
-      emitEvent({ type: "error", error: "follow_up command requires 'text' field" });
-      return;
-    }
-    const run = deps.runtimeContext.getSnapshot().current_run;
-    if (!run || isAbortRequested()) {
-      emitEvent({ type: "error", command_type: "follow_up", error: "Follow-up requires an active Prompt Run" });
-      return;
-    }
-    try {
-      controlledPromptRunId = run.prompt_run_id;
-      await harnessRef.current.followUp(await controlMedia(command, text));
-      emitEvent({ type: "follow_up_queued" });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      emitEvent({ type: "error", error: msg });
-    }
-  }
+  async function onSteer(command: RpcCommand): Promise<void> { await queueControl(command, "steer"); }
+  async function onFollowUp(command: RpcCommand): Promise<void> { await queueControl(command, "follow_up"); }
 
   // Guard against concurrent onAbort runs (rapid double-click during an
   // orchestration unwind): harness.abort() awaits waitForIdle(), and a second
@@ -804,10 +808,12 @@ export function createPromptHandlers(deps: HandlerDeps, state: HandlerMutableSta
     if (isCompactionInProgress()) {
       throw new Error("Context compaction is in progress and cannot be cancelled; wait for it to complete or time out");
     }
+    abortEpoch++;
     // Long Task fix: harness.abort() only cancels the *current* run, but the
     // orchestration loop issues many sequential prompts (groups, audits,
     // continuation prompts). Set the sticky flag so the loop stops re-arming.
     setAbortRequested(true);
+    getAutomationRuntime()?.resetSession();
     // Drop BOTH suspended clarification states (mid-execution [ASK_USER] and
     // pre-planning clarification) so the next message starts fresh instead of
     // being treated as a clarification answer / auto-resume.
@@ -821,6 +827,8 @@ export function createPromptHandlers(deps: HandlerDeps, state: HandlerMutableSta
       return;
     }
     abortInFlight = true;
+    const abortSettlement = beginSessionAbort();
+    abortSettled = abortSettlement.settled;
     // Gateway currently flattens abort params, while older direct clients may
     // still nest them under params. Prefer the current top-level protocol.
     const abortParams = command?.params as Record<string, unknown> | undefined;
@@ -844,7 +852,6 @@ export function createPromptHandlers(deps: HandlerDeps, state: HandlerMutableSta
       log.error("Abort failed", { error: msg });
       emitEvent({ type: "error", error: `Abort failed: ${msg}`, command_type: "abort" });
     } finally {
-      abortInFlight = false;
       // Terminal settle event for the Gateway: work-engine defers run
       // release / cascade until abort_completed arrives, and session-pool
       // transitions the adapter back to idle on it. Emitted unconditionally
@@ -854,11 +861,16 @@ export function createPromptHandlers(deps: HandlerDeps, state: HandlerMutableSta
       // teardown succeeding, or cancellationSettlingAdapters never converges.
       // Echo task_id/work_id when the abort command carried them so the
       // Gateway can match the exact task instead of falling back to session lookup.
-      emitEvent({
-        type: "abort_completed",
-        ...(typeof taskId === "string" ? { task_id: taskId } : {}),
-        ...(typeof workId === "string" ? { work_id: workId } : {}),
-      });
+      try {
+        emitEvent({
+          type: "abort_completed",
+          ...(typeof taskId === "string" ? { task_id: taskId } : {}),
+          ...(typeof workId === "string" ? { work_id: workId } : {}),
+        });
+      } finally {
+        abortInFlight = false;
+        abortSettlement.settle();
+      }
     }
   }
 

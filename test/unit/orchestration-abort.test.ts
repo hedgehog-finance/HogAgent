@@ -1,3 +1,4 @@
+import { AgentToolRegistry } from "../../src/tool-registry.ts";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -72,7 +73,7 @@ describe("executeLongTask — user abort", () => {
   function makeDeps(promptImpl: () => Promise<any>) {
     let promptCalls = 0;
     const mainHarness = {
-      getActiveTools: () => [],
+      getTools: () => [], getActiveTools: () => [],
       setActiveTools: async () => {},
       setResources: () => {},
       prompt: async () => {
@@ -82,6 +83,7 @@ describe("executeLongTask — user abort", () => {
     };
     const deps: any = {
       mainHarness,
+      toolRegistry: new AgentToolRegistry(),
       auditModelObj: { id: "audit-model", provider: "test", api: "openai-completions" },
       auditConfig: { apiKey: "test-key", maxIterations: 2 },
       env: {},

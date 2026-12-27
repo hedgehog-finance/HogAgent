@@ -1,3 +1,4 @@
+import { AgentToolRegistry } from "../../src/tool-registry.ts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -58,7 +59,8 @@ describe("Long Task recovery cursor", () => {
 
   function makeDeps(prompt: (text: string) => Promise<any>, events: any[] = []) {
     return {
-      mainHarness: { getActiveTools: () => [], setActiveTools: () => {}, setResources: () => {}, prompt },
+      toolRegistry: new AgentToolRegistry(),
+      mainHarness: { getTools: () => [], getActiveTools: () => [], setActiveTools: () => {}, setResources: () => {}, prompt },
       auditModelObj: { id: "audit-model", provider: "test", api: "openai-completions" },
       auditConfig: { apiKey: "test-key", maxIterations: 1 },
       env: {},
@@ -370,10 +372,7 @@ describe("Long Task recovery cursor", () => {
     expect(redoPrompts[0]).toContain("keep chapter 3 short");
   });
 
-  it("a continuation dispatch resuming a suspended group suppresses further clarification", async () => {
-    // "[Continue Task]" while suspended on [ASK_USER] means "stop asking, just
-    // execute": the directive must still reach the suspended group's prompt,
-    // but no clarification instruction and no further suspension may happen.
+  it("a continuation dispatch omits optional clarification guidance", async () => {
     const prompts: string[] = [];
     let groupCalls = 0;
     let planningDone = false;
@@ -417,6 +416,26 @@ describe("Long Task recovery cursor", () => {
     expect(redoPrompt).toBeDefined();
     // No invitation to ask further questions on the resumed prompt.
     expect(redoPrompt).not.toContain("Asking Clarification Questions");
+  });
+
+  it('still persists and waits for explicit required input after optional clarification is disabled', async () => {
+    const events: any[] = [];
+    const deps = makeDeps(async text => ({ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text:
+      text.includes('Current Step Group to Execute') ? '[ASK_USER]\n请确认本次付款金额和收款方。'
+        : JSON.stringify([{ id: 'step_1', group: 'group_1', description: 'payment' }]),
+    }] }), events);
+    const emit = deps.emitEvent;
+    deps.emitEvent = (event: any) => {
+      if (event.reason === 'waiting_for_user') expect(readOrchestrationState(testDir)?.status).toBe('clarification_suspended');
+      emit(event);
+    };
+    await executeLongTask({ ...classification, skipClarification: true }, deps);
+    expect(hasPendingOrchestration()).toBe(true);
+    forceNoFurtherClarification();
+    await resumeOrchestrationWithUserAnswer('[Continuation Directive]\nSkip optional clarification.');
+    expect(hasPendingOrchestration()).toBe(true);
+    expect(events.filter(event => event.type === 'agent_end').map(event => event.reason)).toEqual(['waiting_for_user', 'waiting_for_user']);
+    expect(events.some(event => event.type === 'orchestration_completed')).toBe(false);
   });
 
   it("does not swallow a failed context checkpoint as a skipped group", async () => {

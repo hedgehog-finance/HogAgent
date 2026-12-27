@@ -19,11 +19,13 @@ npm run build
 
 Compiled output is placed in the `dist/` directory. The same build replaces `dist/src/web/public/` with the current WebUI assets, keeping the client and compiled server on the same protocol. Restart the WebUI server after building, once its sessions are idle, then reload the browser. Existing processes retain the previously loaded server/agent code.
 
-Keep the complete `dist/src/web/public/` directory, including `preview-vendor/` and KaTeX fonts, in deployment packages. Markdown previews load these local assets on demand. The standalone checkout includes the generated chart parser and contract inputs, so builds and deployments need no sibling projects or CDN. In the monorepo, build/check still verify the shared sources; see [Development](development.md).
+Keep the complete `dist/src/web/public/` directory, including `preview-vendor/` and KaTeX fonts, in deployment packages. Markdown previews load these local assets on demand. The standalone checkout includes both generated parser modules (`scripts/chart-data.js` and `scripts/markdownFence.js`) and contract inputs, so builds and deployments need no sibling projects or CDN. In the monorepo, build/check still verify the shared sources; see [Development](development.md).
+
+HogAgent 1.2.8 ships with five [built-in Skills](skills.md#bundled-skills). Use a fresh package directory for upgrades so obsolete files from a previous installation do not remain discoverable under `skills/`. Keep workspace files separate. See [optional financial Skills](skills.md#optional-financial-skills) for installing individual packages and their dependencies.
 
 ### Method 2: Via HedgehogGateway
 
-When deployed alongside HedgehogGateway, HogAgent is managed as a subprocess. Gateway handles the lifecycle (start/stop/restart) and workspace initialization. Gateway deployment documentation lives in its own project.
+When deployed alongside HedgehogGateway, HogAgent is managed as a subprocess. Gateway handles the lifecycle (start/stop/restart) and workspace initialization. Its service package and desktop payload preserve HogAgent's complete built WebUI directory when copying `dist/`; replacing it with `src/web/public/` would discard the generated preview dependencies. Gateway deployment documentation lives in its own project.
 
 ---
 
@@ -98,7 +100,7 @@ Located in `~/.hogagent/`:
 | `llm-settings.json` | LLM provider configuration (provider/apiKey/baseUrl) |
 | `search_settings.json` | Search provider configuration |
 | `user_settings.json` | Per-user workspace mappings and UI theme |
-| `hogagent.json` | System-level settings (extensions, cache, memory) |
+| `hogagent.json` | System-level settings (extensions, cache, sandbox); legacy native memory fields are ignored |
 | `skills_config.json` | Skill API keys and mode visibility |
 | `web-jwt-secret.key` | Standalone WebUI HS256 key (`0600`, generated automatically) |
 

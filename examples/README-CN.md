@@ -5,11 +5,10 @@
 这些 TypeScript 示例演示如何通过 stdin/stdout JSONL 接口使用 HogAgent 的对话、工具执行、文件交付和会话管理能力。
 
 - **官网：**[ciweiai.com/hogagent.html](https://ciweiai.com/hogagent.html)
-- **相关金融数据源和工具：**[Hedgehog Skills](https://github.com/hedgehog-finance/hedgehog-skills/)
 
 ## 运行条件
 
-使用 **Node.js >= 22.19.0**，在仓库根目录中安装依赖，并通过 Web UI 或 `~/.hogagent/llm-settings.json` 配置模型。涉及搜索和金融 Skills 的示例还需配置相应服务。Node.js 可直接运行这些 TypeScript 示例，无需额外运行器。命令在仓库根目录执行。
+使用 **Node.js >= 22.19.0**，在仓库根目录中安装依赖，并通过 Web UI 或 `~/.hogagent/llm-settings.json` 配置模型。按任务需要配置额外的工具或 Skills。Node.js 可直接运行这些 TypeScript 示例，无需额外运行器。命令在仓库根目录执行。
 
 ```bash
 git clone https://github.com/hedgehog-finance/HogAgent.git

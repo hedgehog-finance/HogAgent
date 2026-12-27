@@ -35,7 +35,11 @@ vi.mock('../../src/vendor/agent/harness/agent-harness.ts', () => ({
     listeners: Array<(event: any) => void> = [];
     private options: any;
     constructor(options: any) { this.options = options; scenario.options = options; scenario.harness = this; }
-    on() { return () => {}; }
+    hooks = new Map<string, Array<(event: any) => unknown>>();
+    on(type: string, handler: (event: any) => unknown) {
+      this.hooks.set(type, [...this.hooks.get(type) ?? [], handler]);
+      return () => {};
+    }
     subscribe(listener: (event: any) => void) { this.listeners.push(listener); return () => {}; }
     async abort() {}
     async prompt(text: string) {
@@ -153,6 +157,18 @@ describe('audit verification status', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  it('blocks late provider dispatch after an audit times out during preparation', async () => {
+    scenario.mode = 'timeout';
+    const pending = auditScore('final', {} as any, { minPassScore: 70, apiKey: 'fixture' } as any,
+      {} as any, [], [], { goals: [], criteria: [], results: '', plan: '', sessionTaskDir: '/unused',
+        workspaceDir: '/unused', lastLlmReply: '', fileListContent: '(none)' });
+    const dispatch = () => scenario.harness.hooks.get('before_provider_request').forEach((hook: any) => hook({}));
+    expect(dispatch).not.toThrow();
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect((await pending).skipped).toBe(true);
+    expect(dispatch).toThrow(OrchestrationAbortedError);
+  });
+
   it.each(['error', 'key', 'turn-limit', 'timeout', 'scored', 'failed'])('%s preserves a truthful verdict', async mode => {
     scenario.mode = mode;
     const pending = auditScore('final', {} as any, { minPassScore: 70, apiKey: 'fixture' } as any,
@@ -258,6 +274,8 @@ describe('audit verification status', () => {
       }
       expect(scenario.classificationPrompt).toContain('<invocation_scope name="classification">');
       expect(scenario.classificationPrompt).toContain('complexity alone never requires files');
+      expect(scenario.classificationPrompt).toContain('Require file deliverables under');
+      expect(scenario.classificationPrompt).not.toContain('Persist files to');
       expect(auditPrompt).toContain('<invocation_scope name="audit">');
       expect(auditPrompt).toContain('use lenient, outcome-based judgment');
       expect(auditPrompt).toContain('relative to workspaceDir, never relative to sessionTaskDir/projectDir');

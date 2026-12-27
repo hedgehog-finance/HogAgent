@@ -54,6 +54,17 @@ describe("WebUI server authentication", () => {
       expect(firstPage.headers.get("referrer-policy")).toBe("no-referrer");
 
       expect((await fetch(`${base}/api/themes`)).status).toBe(401);
+      expect((await fetch(`${base}/api/search-settings`)).status).toBe(401);
+      const searchResponse = await fetch(`${base}/api/search-settings`, {
+        method: 'POST', headers: { Authorization: `Bearer ${firstToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'brave', fields: { api_key: 'search-fixture-secret' } }),
+      });
+      expect(searchResponse.status).toBe(200);
+      const searchResult = await searchResponse.json() as { search: Record<string, unknown> };
+      expect(searchResult.search).toMatchObject({ provider: 'brave', configured: true });
+      expect(JSON.stringify(searchResult.search)).not.toContain('search-fixture-secret');
+      const searchRead = await fetch(`${base}/api/search-settings`, { headers: { Authorization: `Bearer ${firstToken}` } });
+      expect((await searchRead.json() as { search: unknown }).search).toMatchObject({ provider: 'brave', configured: true });
       expect((await fetch(`${base}/api/does-not-exist`)).status).toBe(401);
       const tamperedToken = `${firstToken.slice(0, -1)}${firstToken.endsWith("a") ? "b" : "a"}`;
       expect((await fetch(`${base}/api/themes`, {

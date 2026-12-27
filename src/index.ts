@@ -1,6 +1,12 @@
 import { fetchModelsForProvider } from "./model-updater.ts";
 import { modelMediaCapabilities } from "./media/context.ts";
 import { gatewayProjectsDirectory } from "./gateway-project.ts";
+import { AutomationRuntime, setAutomationRuntime } from './automation/runtime.ts';
+import { registerAutomationToolGuard } from './automation/tool-guard.ts';
+import { getAutomationSettings } from './automation/config.ts';
+import { getAutomationInstallationStatus, checkAutomationEnvironment } from './automation/installer.ts';
+import { WebAutomationSessionStore } from './automation/web-sessions.ts';
+import { setAbortRequested, setHarnessFinalizationDeferred } from './agent-state.ts';
 /**
  * HogAgent Main Entry Point
  *
@@ -49,6 +55,7 @@ import {
 import { createLogger } from "./utils/logger.ts";
 import { createMathCalcTool } from "./tools/math-calc.ts";
 import { createWebSearchTool } from "./tools/web-search.ts";
+import { SearchSetupRuntime, setSearchSetupRuntime } from './search-setup.ts';
 import { createWebFetchTool } from "./tools/web-fetch.ts";
 import { createBuiltinTools } from "./tools/builtin-tools.ts";
 import { prepareBashRuntime } from "./tools/bash-sandbox.ts";
@@ -73,6 +80,7 @@ import {
 } from "./model-utils.ts";
 import { buildSystemPrompt } from "./system-prompt.ts";
 import { loadSkillsFromDirs } from "./skill-loader.ts";
+import { groupGatewaySession } from "./session-groups.ts";
 import { openOrCreateSessionStorage } from "./session-storage.ts";
 import { createHogAgentContext } from "./agent-context.ts";
 import { subscribeToHarnessEvents } from "./harness-events.ts";
@@ -181,8 +189,8 @@ export async function createHogAgent(cliArgs?: CliArgs): Promise<HogAgentInstanc
           )
         : configModelToAgentModel(
             { id: HEDGEHOG_DEFAULT_MODEL_ID, name: "Qwen 3.8 Flash", contextWindow: DEFAULT_CONTEXT_WINDOW },
-            "hedgehog",
-            "https://api.ciweiai.com/api/llm/v1",
+            config.llmProvider.provider,
+            config.llmProvider.baseUrl || "",
             sysCfg.explicitCache,
           );
 
@@ -199,6 +207,7 @@ export async function createHogAgent(cliArgs?: CliArgs): Promise<HogAgentInstanc
     : null;
 
   const storage = await openOrCreateSessionStorage(env, sessionFilePath, config.workspaceDir, config.sessionId);
+  groupGatewaySession(config.user, config.sessionId);
   const session = new Session(storage);
 
   // 5. Load skills
@@ -296,10 +305,40 @@ export async function createHogAgent(cliArgs?: CliArgs): Promise<HogAgentInstanc
   // 7.1. Business tracking context (updated by prompt command metadata from Gateway)
   const llmTracking: LlmTrackingContext = { sessionId: config.sessionId, workId: "", taskId: "" };
   registerLlmMetadataHook(harness, llmTracking);
+  registerAutomationToolGuard(harness);
   registerMainLlmContextThrottle(harness);
 
   // 7.5. Create HogAgent context (holds harnessRef — survives session rebuilds)
   const hogContext = createHogAgentContext(harnessRef, config, llmTracking, runtimeContext, toolRegistry, sessionRef);
+  const searchSetup = new SearchSetupRuntime(() => {
+    const run = runtimeContext.getSnapshot().current_run;
+    return { sessionId: config.sessionId, runId: run?.run_id ?? run?.prompt_run_id ?? '' };
+  }, emitEvent);
+  setSearchSetupRuntime(searchSetup);
+  const automation = new AutomationRuntime({
+    getOwner: () => {
+      const run = runtimeContext.getSnapshot().current_run;
+      const attributes = run?.attributes.automation as { managed?: boolean; recovery?: boolean } | undefined;
+      return { sessionId: config.sessionId, sessionTaskDir: config.sessionTaskDir,
+        runId: run?.run_id ?? run?.prompt_run_id ?? '', workId: run?.work_id, taskId: run?.task_id,
+        managed: attributes?.managed === true, recovery: attributes?.recovery === true,
+        gatewayManaged: process.env.HOGAGENT_GATEWAY_MANAGED === '1', mode: currentMode ?? 'standard' };
+    },
+    getModel: () => harnessRef.current.getModel(), emitEvent,
+    lockDirectory: join(getSystemDir(), 'automation', 'desktop.lock'),
+    isEnabled: () => getAutomationSettings().enabled,
+    onHandoff: () => { setHarnessFinalizationDeferred(true); setAbortRequested(true); void harnessRef.current.abort().catch(() => undefined); },
+    onPrepared: owner => {
+      const connectionId = process.env.HOGAGENT_WEB_CONNECTION_ID;
+      const user = process.env.HOGAGENT_WEB_USER;
+      if (connectionId && user) new WebAutomationSessionStore().put({ connectionId, sessionId: owner.sessionId, user, workspace: config.workspaceDir, mode: owner.mode === 'long_task' ? 'long_task' : 'standard', updatedAt: new Date().toISOString() });
+    },
+  });
+  setAutomationRuntime(automation);
+  automation.updateAvailability(getAutomationInstallationStatus());
+  if (automation.snapshot().enabled) {
+    automation.updateAvailability(await checkAutomationEnvironment());
+  }
 
   // 7.6. Create activity logger
   const activityLogger = createActivityLogger(join(config.sessionTaskDir, "log.txt"));
@@ -331,6 +370,7 @@ export async function createHogAgent(cliArgs?: CliArgs): Promise<HogAgentInstanc
   // Note: harnessRef.current.abort() and waitForIdle() are registered by bin/hogagent.ts via
   // onShutdown(instance.shutdown); this section only handles extension shutdown and session file cleanup
   onShutdown(async () => {
+    await automation.shutdown();
     await shutdownExtensions();
     // Clean up current session files if no user messages were sent
     try {
@@ -382,6 +422,8 @@ export async function createHogAgent(cliArgs?: CliArgs): Promise<HogAgentInstanc
       supports_concurrent_history_read: true,
       supports_steering: true,
       media: modelMediaCapabilities(harnessRef.current.getModel()),
+      automation: automation.snapshot(),
+      search: searchSetup.snapshot(),
       runtime_context: getRuntimeContextCapability(),
       llmProvider: {
         provider: config.llmProvider.provider,
@@ -417,6 +459,7 @@ export async function createHogAgent(cliArgs?: CliArgs): Promise<HogAgentInstanc
     hasIncompleteOrchestration: () => hasIncompleteOrchestration(config.sessionTaskDir),
     async shutdown(): Promise<void> {
       log.info("Shutting down HogAgent");
+      await automation.shutdown();
       await harnessRef.current.abort();
       await harnessRef.current.waitForIdle();
       await shutdownExtensions();

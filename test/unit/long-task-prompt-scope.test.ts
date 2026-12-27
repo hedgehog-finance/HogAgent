@@ -1,3 +1,4 @@
+import { AgentToolRegistry } from "../../src/tool-registry.ts";
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,7 +8,7 @@ import { beginInstructionSnapshot, endInstructionSnapshot } from '../../src/inst
 import { getInstructionScope } from '../../src/instruction-scope.ts';
 import { RuntimeContextManager } from '../../src/runtime-context.ts';
 import { resetAllModuleState } from '../../src/agent-state.ts';
-import { clearPendingOrchestration, executeLongTask, resumeOrchestrationWithUserAnswer, resumeInterruptedOrchestration, readOrchestrationState, type LongTaskDeps } from '../../src/long-task-orchestrator.ts';
+import { clearPendingOrchestration, hasPendingOrchestration, executeLongTask, resumeOrchestrationWithUserAnswer, resumeInterruptedOrchestration, readOrchestrationState, type LongTaskDeps } from '../../src/long-task-orchestrator.ts';
 import type { AssistantMessage } from '../../src/vendor/ai/types.ts';
 import type { AuditClassification } from '../../src/utils/types.ts';
 
@@ -42,8 +43,9 @@ describe('Long Task instruction and automation boundaries', () => {
     const prompts: Array<{ text: string; system: string; scope: string }> = [];
     const runtime = new RuntimeContextManager({ workspaceDir: root, mode: 'rpc' });
     runtime.bindSession('session', root);
-    runtime.beginPromptRun({ schema_version: '1.0', attributes: { policy_revision: 'run-v1' } });
+    runtime.beginPromptRun({ schema_version: '1.0', attributes: { policy_revision: 'run-v1', investment_style: { status: 'selected', id: 'style', version: 1, name: 'Style', text: 'frozen-style-summary' } } });
     const mainHarness = {
+      getTools: () => ["read", "write", "bash"].map(name => ({ name })),
       getActiveTools: () => activeTools.map(name => ({ name })),
       setActiveTools: vi.fn(async (names: string[]) => { activeTools = names; }),
       setResources: vi.fn(async () => {}),
@@ -63,7 +65,7 @@ describe('Long Task instruction and automation boundaries', () => {
         return reply('Summary\n{"schema_version":"1.0","type":"delivery_decision","mode":"none"}');
       }),
     };
-    const deps = { mainHarness, workspaceDir: root, sessionTaskDir: root, allTools: [], allSkills: [], auditConfig: { maxIterations: 0 }, emitEvent: vi.fn(), ensureContextCapacity: vi.fn(async () => {}), runtimeContext: runtime.getSnapshot() } as unknown as LongTaskDeps;
+    const deps = { mainHarness, toolRegistry: new AgentToolRegistry(), workspaceDir: root, sessionTaskDir: root, allTools: [], allSkills: [], auditConfig: { maxIterations: 0 }, emitEvent: vi.fn(), ensureContextCapacity: vi.fn(async () => {}), runtimeContext: runtime.getSnapshot() } as unknown as LongTaskDeps;
     return { deps, prompts, mainHarness };
   }
 
@@ -72,6 +74,8 @@ describe('Long Task instruction and automation boundaries', () => {
     await executeLongTask(classification, deps);
     expect(prompts.map(p => p.scope)).toEqual(['planning', 'long_task_group', 'long_task_group', 'main']);
     for (const prompt of prompts) {
+      expect(prompt.system).toContain('frozen-style-summary');
+      expect(prompt.text).not.toContain('frozen-style-summary');
       expect(prompt.system).toContain('common-rules-v1');
       expect(prompt.system).toContain('hog-supplement-v1');
       expect(prompt.system).toContain('process-rules-v1');
@@ -89,6 +93,28 @@ describe('Long Task instruction and automation boundaries', () => {
     expect(finalAudit[6].lastLlmReply).toContain('evidence-group_1');
     expect(finalAudit[6].lastLlmReply).toContain('evidence-group_2');
     expect(finalAudit[6].runtimeContext).toBe(deps.runtimeContext);
+    expect(finalAudit[6].runtimeContext.current_run.attributes.investment_style.text).toBe('frozen-style-summary');
+  });
+
+  it.each([false, true])('keeps optional evidence persistence in execution scope and the current root (project=%s)', async project => {
+    const { deps, prompts } = setup();
+    if (project) {
+      deps.projectDir = join(root, 'project');
+      mkdirSync(deps.projectDir);
+    }
+    await executeLongTask(classification, deps);
+    const groups = prompts.filter(p => p.scope === 'long_task_group');
+    expect(groups).toHaveLength(2);
+    for (const { text } of groups) {
+      expect(text).toContain('needed to retain evidence for later steps');
+      expect(text).toContain('empty output_files array');
+      expect(text).toContain(project ? `project directory (${deps.projectDir})` : `session task directory (${root})`);
+    }
+    expect(prompts.filter(p => p.scope !== 'long_task_group').every(p => !p.text.includes('needed to retain evidence for later steps'))).toBe(true);
+    // No extra summary/compaction turns: capacity is checked by the existing host boundary.
+    expect(prompts.map(p => p.scope)).toEqual(['planning', 'long_task_group', 'long_task_group', 'main']);
+    expect(deps.ensureContextCapacity).toHaveBeenCalled();
+    expect(Object.values(readOrchestrationState(root)!.groupFilesMapData).flat()).toEqual([]);
   });
 
   it('reports an unfinished group honestly but lets the lenient audit judge whether the core goal was achieved', async () => {
@@ -100,6 +126,46 @@ describe('Long Task instruction and automation boundaries', () => {
     expect(finalAudit[6].results).not.toContain('steps have been executed');
     expect(prompts.at(-1)!.text).toContain('passed final audit');
     expect(prompts.at(-1)!.text).toContain('group_1: NOT completed');
+  });
+
+  it('retains a reply after restart for subsequent groups and audit', async () => {
+    const { deps, mainHarness, prompts } = setup();
+    const original = mainHarness.prompt.getMockImplementation()!;
+    let asked = false;
+    mainHarness.prompt.mockImplementation(async text => {
+      if (!asked && getInstructionScope() === 'long_task_group') { asked = true; return reply('[ASK_USER]\nWhich company?'); }
+      return original(text);
+    });
+    await executeLongTask(classification, deps);
+    const state = readOrchestrationState(root)!;
+    expect(state.status).toBe('clarification_suspended');
+    clearPendingOrchestration();
+    await resumeInterruptedOrchestration(state, deps, '[Continue Task]\nAdditional instructions from the user for this continuation:\nCOMPANY_A');
+    expect(prompts.find(p => p.text.includes('Current Step Group to Execute: group_2'))?.text).toContain('COMPANY_A');
+    expect(audit.mock.calls.at(-1)?.[6].plan).toContain('COMPANY_A');
+  });
+
+  it.each(['memory', 'restart'])('waits at final notification and resumes from %s without repeating completed groups', async recovery => {
+    const { deps, mainHarness, prompts } = setup();
+    const original = mainHarness.prompt.getMockImplementation()!;
+    let asked = false;
+    mainHarness.prompt.mockImplementation(async text => {
+      if (!asked && getInstructionScope() === 'main') { asked = true; return reply('[ASK_USER]\nShould the report include the private appendix?'); }
+      return original(text);
+    });
+    await executeLongTask(classification, deps);
+    expect(hasPendingOrchestration()).toBe(true);
+    expect(readOrchestrationState(root)?.status).toBe('clarification_suspended');
+    expect(deps.emitEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'agent_end', reason: 'waiting_for_user' }));
+    if (recovery === 'memory') await resumeOrchestrationWithUserAnswer('Exclude the appendix', deps);
+    else {
+      const state = readOrchestrationState(root)!;
+      clearPendingOrchestration();
+      await resumeInterruptedOrchestration(state, deps, '[Continue Task]\nAdditional instructions from the user for this continuation:\nExclude the appendix');
+    }
+    expect(hasPendingOrchestration()).toBe(false);
+    expect(prompts.filter(p => p.scope === 'long_task_group')).toHaveLength(2);
+    expect(prompts.at(-1)?.text).toContain('Exclude the appendix');
   });
 
   it('refreshes pending clarification dependencies at the next run boundary', async () => {

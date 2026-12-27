@@ -45,17 +45,15 @@ describe("web-search tool", () => {
 
     it("should return informative message when not configured", async () => {
       const result = await execute({ query: "test query" });
-      expect(result.content[0].text).toContain("Web search is not configured");
-      expect(result.content[0].text).toContain("HOGAGENT_SEARCH_PROVIDER");
-      expect(result.content[0].text).toContain("HOGAGENT_SEARCH_API_KEY");
+      expect(result.content[0].text).toContain("provider is not configured");
+      expect(result.content[0].text).toContain("search settings");
+      expect(result.content[0].text).toContain("Do not request API keys in chat");
     });
 
-    it("should mention Chinese providers in help message", async () => {
+    it("keeps the missing-configuration result compact and considers other search capabilities", async () => {
       const result = await execute({ query: "test query" });
-      expect(result.content[0].text).toContain("bocha");
-      expect(result.content[0].text).toContain("metaso");
-      expect(result.content[0].text).toContain("zhipu");
-      expect(result.content[0].text).toContain("HOGAGENT_BOCHA_API_KEY");
+      expect(result.content[0].text).toContain("search Skills and MCP/tools first");
+      expect(result.content[0].text.length).toBeLessThan(600);
     });
 
     it("should include error details", async () => {

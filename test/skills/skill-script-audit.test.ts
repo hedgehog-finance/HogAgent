@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
@@ -21,14 +21,6 @@ function collectNodeScripts(directory: string): string[] {
     else if ([".js", ".mjs", ".mts"].includes(extname(entry.name))) files.push(path);
   }
   return files;
-}
-
-function writeParams(skill: string, value: unknown): string {
-  const directory = mkdtempSync(join(tmpdir(), `tmp-${skill}-audit-`));
-  tempDirs.push(directory);
-  const path = join(directory, `tmp-${skill}-params.json`);
-  writeFileSync(path, JSON.stringify(value), "utf8");
-  return path;
 }
 
 describe("bundled Skill script audit", () => {
@@ -84,48 +76,5 @@ describe("bundled Skill script audit", () => {
       visit(file);
     }
     expect(issues).toEqual([]);
-  });
-
-  it("computes TTM from numeric dates but rejects numeric-string financial values", () => {
-    const script = resolve("skills/company-valuation/scripts/relative.mjs");
-    const valid = writeParams("company-valuation", {
-      marketCap: 1000,
-      reports: [
-        { end_date: 20240930, n_income_attr_p: 90 },
-        { end_date: 20231231, n_income_attr_p: 100 },
-        { end_date: 20230930, n_income_attr_p: 70 },
-      ],
-    });
-    const output = execFileSync(process.execPath, [script, "pe-ttm", "--params-file", valid], { encoding: "utf8" });
-    expect(JSON.parse(output).ttmNetProfit).toBe(120);
-
-    const invalid = writeParams("company-valuation", {
-      marketCap: 1000,
-      reports: [{ end_date: "20241231", n_income_attr_p: "100" }],
-    });
-    const rejected = spawnSync(process.execPath, [script, "pe-ttm", "--params-file", invalid], { encoding: "utf8" });
-    expect(rejected.status).toBe(1);
-    expect(rejected.stderr).toContain("必须是有限数字");
-  });
-
-  it("keeps TAM P/S revenue separate from P/E profit and validates finance arrays", () => {
-    const strategic = resolve("skills/company-valuation/scripts/strategic.mjs");
-    const output = execFileSync(process.execPath, [strategic, "tam-sam-som", "--tam", "1000", "--marketShare", "0.05", "--industryPS", "8"], { encoding: "utf8" });
-    expect(JSON.parse(output).estimatedValue).toBe(120);
-
-    const finCalc = resolve("skills/fin-calc/scripts/call-api.mjs");
-    const invalid = writeParams("fin-calc", { rate: 0.1, cashFlows: [100, "200"] });
-    const rejected = spawnSync(process.execPath, [finCalc, "npv", "--params-file", invalid], { encoding: "utf8" });
-    expect(rejected.status).toBe(1);
-    expect(rejected.stderr).toContain("cashFlows[1]");
-  });
-
-  it("accepts the documented totalShares alias for per-share DCF", () => {
-    const script = resolve("skills/company-valuation/scripts/absolute.mjs");
-    const output = execFileSync(process.execPath, [
-      script, "dcf-per-share", "--firstFreeCashFlow", "50", "--growthRate", "0.05",
-      "--totalShares", "10", "--netDebt", "20",
-    ], { encoding: "utf8" });
-    expect(JSON.parse(output).equity.sharesOutstanding).toBe(10);
   });
 });

@@ -359,6 +359,34 @@ const state = {
   currentBaseUrl: "",
   currentApiKey: "",
   capabilities: null,
+  automation: null,
+  searchSetup: null,
+  searchSetupSynced: false,
+  searchSetupConsumed: '',
+  searchSetupDismissed: '',
+  searchSettings: null,
+  searchSettingsBusy: '',
+  searchSettingsError: '',
+  searchDrafts: {},
+  searchEditingProvider: '',
+  searchSyncPending: false,
+  automationSettings: null,
+  automationReadRequest: null,
+  automationReadDeadline: 0,
+  automationConfig: { enabled: false, headless: false },
+  automationRequest: null,
+  automationRequestDeadline: 0,
+  automationInstalling: false,
+  automationOperation: null,
+  automationChecked: false,
+  automationSynced: false,
+  automationIntroKey: '',
+  automationGuideOpen: false,
+  automationSetupRequest: null,
+  automationConsumedSetupRequest: '',
+  paymentInteractions: new Map(),
+  paymentResponses: new Map(),
+  paymentRenderKey: '',
   messages: [],
   followLatestMessages: true,
   streamingMessageId: null,
@@ -463,7 +491,7 @@ const SEARCH_PROVIDER_FIELDS = {
         { value: "oneMonth", label: "Past month" },
         { value: "oneYear", label: "Past year" },
       ], default: "noLimit" },
-    { key: "categories", label: "Categories (optional, comma-separated)", type: "text", placeholder: "e.g. finance,technology" },
+    { key: "categories", label: "Categories (optional, comma-separated)", type: "text", placeholder: "e.g. science,technology" },
   ],
   metaso:     [
     { key: "api_key", label: "API Key", type: "password", placeholder: "Enter Metaso API Key" },
@@ -520,19 +548,291 @@ function renderMarkdown(text) {
 
 // ─── UI Helpers ───────────────────────────────────────────────────────────────
 
+const AUTOMATION_CONSENT_VERSION = '2026-11-02';
+const AUTOMATION_LABELS = { available: '可用', ready: '可用', disabled: '未启用', unavailable: '不可用', unsupported: '不支持', unverified: '未检查', unknown: '未检查', not_installed: '未安装', missing: '未安装', installing: '安装中', checking: '检查中', repairing: '修复中', failed: '失败', error: '失败', permission_required: '需要主机授权', consent_required: '需要启用授权', idle: '未安装', installed: '已安装' };
+function automationLabel(value) { return AUTOMATION_LABELS[value] || value || '未提供'; }
+function currentPaymentInteractions() { return []; }
+function acceptPaymentInteraction() { /* Retired cards cannot authorize actions. */ }
+function automationSettingsKey(snapshot) { return JSON.stringify([snapshot?.enabled, snapshot?.headless, snapshot?.installation, snapshot?.setup?.host]); }
+function applyAutomationSettings(snapshot, readOnly = false) {
+  if (!snapshot || typeof snapshot !== 'object') return;
+  const previous = state.automationSettings;
+  // A static installation read is not a new environment/model probe.
+  state.automationSettings = readOnly && previous && automationSettingsKey(previous) === automationSettingsKey(snapshot)
+    ? { ...snapshot, desktop: previous.desktop, browser: previous.browser } : snapshot;
+  state.automationConfig.enabled = snapshot.enabled === true;
+}
+function applyAutomationSnapshot(snapshot, sessionId = state.sessionId) {
+  if (!snapshot || typeof snapshot !== 'object') return;
+  state.automation = snapshot;
+  state.automationConfig.enabled = snapshot.enabled === true;
+  state.automationSynced = true;
+  if (!state.automationRequest) applyAutomationSettings(snapshot);
+  const request = snapshot.setupRequest;
+  if (request?.sessionId === sessionId && request.requestId !== state.automationConsumedSetupRequest && request.requestId !== state.automationSetupRequest?.requestId) {
+    state.automationSetupRequest = request; state.automationGuideOpen = true;
+  }
+  if (!request || request.sessionId !== sessionId || request.requestId === state.automationConsumedSetupRequest) state.automationSetupRequest = null;
+  if (Array.isArray(snapshot.pending)) {
+    // Only an authoritative snapshot, never browser storage or a text reply,
+    // may restore pending approvals after reconnecting.
+    const pendingIds = new Set(snapshot.pending.map(item => `${item.sessionId}:${item.requestId}`));
+    for (const [key, value] of state.paymentInteractions) {
+      if (value.sessionId === sessionId && !pendingIds.has(key)) { state.paymentInteractions.delete(key); state.paymentResponses.delete(key); }
+    }
+    for (const item of snapshot.pending) acceptPaymentInteraction(item);
+    for (const [key, response] of state.paymentResponses) {
+      if (response.status === 'uncertain' && pendingIds.has(key)) state.paymentResponses.delete(key);
+    }
+  }
+}
+let searchSyncTimer;
+function renderSearchSetup() {
+  const snapshot = state.searchSetup, request = snapshot?.setupRequest;
+  const card = $('search-setup-guide'); if (!card) return;
+  card.hidden = !request || request.sessionId !== state.sessionId || request.requestId === state.searchSetupConsumed;
+  const collapsed = request?.requestId === state.searchSetupDismissed;
+  $('search-setup-body').hidden = collapsed;
+  $('search-setup-toggle').setAttribute('aria-expanded', String(!collapsed));
+  $('search-setup-chevron').textContent = collapsed ? '⌃' : '⌄';
+  const dirty = searchSettingsDirty();
+  const needsSync = !state.searchSetupSynced || Boolean(state.searchSettings?.configured && state.searchSettings.provider !== snapshot?.provider);
+  const blocked = state.isReadOnly || state.isBusy || state.isCompacting || state.sessionTransition !== null || state.pendingNewSessionUI || state.needsNewSession || currentPaymentInteractions().length > 0;
+  const ready = snapshot?.configured && !dirty && !needsSync;
+  $('search-setup-badge').textContent = !state.connected ? '待连接' : dirty ? '待保存' : needsSync ? '待同步' : ready ? '配置完成' : '待设置';
+  $('search-setup-message').textContent = !state.connected ? '连接已断开，配置和填写内容保留。重新连接后可继续。'
+    : dirty ? '还有未保存的设置。请先保存，再继续原任务。'
+    : needsSync ? '会话状态尚未同步。点击“同步会话”重试，无需重新填写 Key。'
+    : ready ? blocked ? '搜索配置已完成。请等待当前操作结束；只读历史需先恢复会话。' : '搜索配置已完成，点击“继续原任务”开始搜索。'
+    : '当前任务需要网络搜索。选择服务商并填写 Key，保存后回到这里继续。';
+  $('search-setup-open').disabled = !state.connected;
+  $('search-setup-open').textContent = ready ? '修改设置' : '设置网络搜索';
+  $('search-setup-continue').hidden = !snapshot?.configured;
+  $('search-setup-continue').disabled = !state.connected || !ready || blocked || Boolean(state.searchSettingsBusy);
+  $('search-setup-sync').hidden = !needsSync;
+  $('search-setup-sync').disabled = !state.connected || state.searchSyncPending;
+  $('search-setup-sync').textContent = state.searchSyncPending ? '正在同步…' : '同步会话';
+}
+function syncSearchSession() {
+  if (!state.connected || state.searchSyncPending) return;
+  state.searchSetupSynced = false; state.searchSyncPending = true;
+  clearTimeout(searchSyncTimer);
+  searchSyncTimer = setTimeout(() => { state.searchSyncPending = false; renderSearchSetup(); }, 15000);
+  try { sendCommand({ type: 'reset_search_cache' }); sendCommand({ type: 'get_state' }); }
+  catch { clearTimeout(searchSyncTimer); state.searchSyncPending = false; }
+  renderSearchSetup();
+}
+$('search-setup-toggle')?.addEventListener('click', () => { state.searchSetupDismissed = state.searchSetupDismissed ? '' : state.searchSetup?.setupRequest?.requestId || ''; renderSearchSetup(); });
+$('search-setup-open')?.addEventListener('click', () => {
+  settingsBtn.click(); document.querySelector('.settings-tab[data-tab="search"]')?.click();
+});
+$('search-setup-later')?.addEventListener('click', () => { state.searchSetupDismissed = state.searchSetup?.setupRequest?.requestId || ''; renderSearchSetup(); });
+$('search-setup-sync')?.addEventListener('click', syncSearchSession);
+$('search-setup-continue')?.addEventListener('click', () => {
+  renderSearchSetup();
+  const request = state.searchSetup?.setupRequest;
+  if ($('search-setup-continue').disabled || !request || request.sessionId !== state.sessionId || request.requestId === state.searchSetupConsumed) return;
+  if (messageInput.value.trim() || state.uploadedFiles.length) { $('search-setup-message').textContent = '草稿已保留，请先发送或清空草稿，再继续原任务。'; return; }
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) { state.searchSetupSynced = false; renderSearchSetup(); return; }
+  state.conversationMode = 'standard'; if ($('mode-selector')) $('mode-selector').value = 'standard';
+  try {
+    if (!sendPrompt('网络搜索设置已完成，请继续此前需要搜索的任务，使用当前可用的搜索工具核实信息。')) throw new Error('Prompt not sent');
+    state.searchSetupConsumed = request.requestId;
+    renderSearchSetup();
+  } catch { $('search-setup-message').textContent = '尚未发送，请检查连接后重试。原任务仍保留。'; }
+});
+function renderAutomation() {
+  renderSearchSetup();
+  const snapshot = state.automationSettings || state.automation;
+  const summaryOf = snapshot => snapshot ? `电脑与浏览器自动操作：${snapshot.enabled ? '已启用' : '未启用'} · 桌面${automationLabel(snapshot.desktop?.status)} · ${snapshot.headless === true ? '无头浏览器' : '浏览器'}${automationLabel(snapshot.browser?.status)}${snapshot.payment?.state === 'unknown' ? ' · 支付结果待核对' : ''}${snapshot.recovery ? ' · 恢复前需要重新观察' : ''}` : '电脑与浏览器自动操作：未提供';
+  const summary = summaryOf(snapshot);
+  const runtime = $('automation-runtime');
+  if (runtime) runtime.textContent = state.automationSynced ? summaryOf(state.automation) : '电脑与浏览器自动操作：会话能力尚未同步';
+  const setup = snapshot?.setup;
+  const introKey = setup ? JSON.stringify(['automation-intro', state.user, setup.host, setup.consentVersion]) : '';
+  if (introKey && introKey !== state.automationIntroKey) {
+    state.automationIntroKey = introKey;
+
+  }
+  if ($('automation-guide')) $('automation-guide').hidden = !state.automationGuideOpen || !state.automationSetupRequest;
+  if ($('automation-guide-message')) $('automation-guide-message').textContent = `执行电脑：${setup?.host || '当前 HogAgent 主机'}。${snapshot?.desktop?.status === 'permission_required' ? '等待电脑端授权。请在执行电脑或已有远程桌面完成系统授权，聊天中的同意不能替代系统授权。' : '电脑操作需要先启用、安装并检查权限。可稍后处理，保留原对话上下文。'}`;
+  if ($('automation-setup-steps')) $('automation-setup-steps').textContent = setup ? [`执行电脑：${setup.host} · ${setup.platform}`, ...setup.steps.map((step, index) => `${index + 1}. ${step}`)].join('\n') : '';
+  const installing = Boolean(state.automationRequest && state.automationInstalling) || snapshot?.installation?.status === 'installing';
+  const installed = ['available', 'installed', 'ready'].includes(snapshot?.installation?.status);
+  const needsDevice = snapshot?.enabled && installed && snapshot?.desktop?.status !== 'available';
+  const checking = Boolean(state.automationRequest) && state.automationOperation === 'check_automation';
+  const failed = ['error', 'failed'].includes(snapshot?.installation?.status);
+  const desktopReady = snapshot?.enabled && snapshot?.desktop?.status === 'available';
+  const hostName = setup?.host || '安装 HogAgent 的电脑';
+  $('automation-host').textContent = setup ? `${hostName} · ${{ darwin: 'macOS', win32: 'Windows', linux: 'Linux' }[setup.platform] || setup.platform}` : '操作将在 HogAgent 所在电脑执行';
+  $('automation-host').title = $('automation-host').textContent;
+  const badge = $('automation-state');
+  badge.textContent = !state.connected ? '待连接' : installing ? '安装中' : checking ? '检查中' : state.automationRequest ? '处理中' : failed ? '安装未完成' : !snapshot?.enabled ? '未启用' : desktopReady ? '桌面已就绪' : needsDevice ? '需电脑端操作' : '待检查';
+  badge.dataset.tone = failed ? 'error' : desktopReady ? 'ready' : needsDevice ? 'attention' : 'neutral';
+  const capabilityLabel = feature => feature?.status === 'unavailable' && feature.reason?.startsWith('Run environment check to verify ') ? '待检查' : automationLabel(feature?.status);
+  $('automation-desktop-state').textContent = capabilityLabel(snapshot?.desktop);
+  $('automation-browser-state').textContent = capabilityLabel(snapshot?.browser);
+  $('automation-install-state').textContent = automationLabel(snapshot?.installation?.status);
+  const activeStage = installing || !installed ? 'install' : desktopReady || checking ? 'check' : 'device';
+  for (const [index, name] of ['install', 'device', 'check'].entries()) {
+    const stage = $(`automation-stage-${name}`);
+    const done = name === 'install' ? installed && !installing : desktopReady && !installing && (name !== 'check' || !checking);
+    stage.dataset.done = String(done);
+    if (!done && name === activeStage) stage.setAttribute('aria-current', 'step'); else stage.removeAttribute('aria-current');
+    stage.firstElementChild.textContent = done ? '✓' : String(index + 1);
+  }
+  $('automation-install-feedback').hidden = !installing;
+  $('automation-install-progress').textContent = snapshot?.installation?.progress !== undefined ? `${snapshot.installation.progress}${typeof snapshot.installation.progress === 'number' ? '%' : ''}` : '正在准备安装，请稍候';
+  $('automation-device-guide').hidden = !needsDevice || installing;
+  const mac = setup?.platform === 'darwin', windows = setup?.platform === 'win32';
+  $('automation-device-title').textContent = `请到${mac ? ' Mac' : windows ? ' Windows 电脑' : '执行电脑'}完成设置`;
+  $('automation-device-route').textContent = mac ? '系统设置 › 隐私与安全性' : windows ? '开始菜单 › 任务计划程序 › 任务计划程序库' : '登录图形桌面并按系统提示授权；无桌面可使用后台浏览器。';
+  $('automation-device-mac').hidden = !mac;
+  $('automation-device-windows').hidden = !windows;
+  $('automation-device-hint').textContent = mac ? '示意图：两个开关均需开启。如系统提示，请重开 CuaDriver。可使用已有远程桌面。' : windows ? '任务不存在时点击“修复安装”。可使用已有远程桌面。' : '完成图形会话设置后，再检查连接。';
+  const setupRequest = state.automationSetupRequest;
+  const taskReady = setupRequest && state.automation?.[setupRequest.target]?.status === 'available';
+  $('automation-guide-open').hidden = Boolean(taskReady);
+  if (taskReady) $('automation-guide-message').textContent = '电脑操作已就绪，可以继续原任务。';
+  if (runtime) runtime.hidden = !(setupRequest && state.automationGuideOpen) && !state.automation?.recovery;
+  if ($('automation-continue')) {
+    $('automation-continue').hidden = setupRequest?.sessionId !== state.sessionId;
+    $('automation-continue').disabled = !state.connected || !state.automationSynced || state.isReadOnly || state.isBusy || state.isCompacting || state.sessionTransition !== null || state.pendingNewSessionUI || state.needsNewSession || Boolean(state.automationRequest) || currentPaymentInteractions().length > 0 || state.automation?.[setupRequest?.target]?.status !== 'available';
+  }
+  $('automation-sync').hidden = setupRequest?.sessionId !== state.sessionId || state.automationSynced && state.automation?.[setupRequest?.target]?.status === 'available';
+  $('automation-sync').disabled = !state.connected || state.isReadOnly;
+  const settingsStatus = $('automation-settings-status');
+  if (settingsStatus) settingsStatus.textContent = [summary, `安装：${automationLabel(snapshot?.installation?.status)}${snapshot?.installation?.progress !== undefined ? ` · ${snapshot.installation.progress}${typeof snapshot.installation.progress === 'number' ? '%' : ''}` : ''}`, snapshot?.desktop?.reason, snapshot?.browser?.reason, snapshot?.installation?.error, snapshot?.payment?.description, snapshot?.recovery?.reason].filter(Boolean).join('\n');
+  const busy = !state.connected || Boolean(state.automationRequest) || installing || ['checking', 'repairing'].includes(snapshot?.installation?.status);
+  $('automation-headless').disabled = busy;
+  const result = $('automation-check-result');
+  result.hidden = !state.automationChecked || busy || !snapshot?.enabled;
+  result.textContent = desktopReady ? '桌面检查通过。可关闭设置，回到对话继续任务。' : snapshot?.headless && snapshot?.browser?.status === 'available' ? '后台浏览器已就绪，可用于浏览器任务。桌面操作仍需电脑端设置。' : '桌面尚未连接。请完成上方电脑端设置，再检查连接。';
+  $('automation-refresh').hidden = !installing;
+  $('automation-refresh').disabled = !state.connected || Boolean(state.automationReadRequest);
+  $('automation-device-check').disabled = busy;
+  $('automation-device-check').hidden = !needsDevice || installing;
+  $('automation-device-check').textContent = state.automationRequest && state.automationOperation === 'check_automation' ? '正在检查…' : '我已完成设置，检查连接';
+  if ($('automation-permissions')) { $('automation-permissions').hidden = !setup?.canRequestPermissions; $('automation-permissions').disabled = busy; }
+  for (const id of ['automation-enable', 'automation-check', 'automation-repair']) if ($(id)) $(id).disabled = busy || (id === 'automation-repair' && !state.automationConfig.enabled);
+  if ($('automation-enable')) {
+    const enabled = state.automationConfig.enabled;
+    $('automation-enable').textContent = enabled ? '启用' : '启用并安装';
+    $('automation-enable').hidden = enabled && $('automation-headless').checked === (state.automationConfig.headless === true);
+    $('automation-enable').classList.toggle('btn-primary', !needsDevice);
+    $('automation-enable').classList.toggle('btn-ghost', Boolean(needsDevice));
+  }
+  $('automation-action-hint').textContent = !state.connected ? '请重新连接 HogAgent，连接恢复后即可操作。' : failed ? '安装未完成，请展开检测详情查看原因，再修复安装。' : state.automationConfig.enabled ? '此处操作立即生效，无需再点底部“保存”。' : '点击“启用并安装”即接受授权范围与风险说明。';
+  const errorNode = $('automation-settings-error');
+  if (errorNode.textContent && errorNode.dataset.message !== errorNode.textContent) document.querySelector('.automation-settings-content').scrollTop = 0;
+  errorNode.dataset.message = errorNode.textContent;
+  if ($('automation-disable')) { $('automation-disable').hidden = !state.automationConfig.enabled; $('automation-disable').disabled = !state.connected || Boolean(state.automationRequest); }
+  $('automation-interactions')?.replaceChildren();
+}
+function sendAutomationOperation(type, enabled) {
+  if (!state.connected || state.automationRequest) return;
+  const requestId = nextMcpRequestId(); state.automationRequest = requestId;
+  state.automationReadRequest = null;
+  state.automationOperation = type;
+  state.automationChecked = false;
+  state.automationInstalling = type === 'repair_automation' || type === 'save_automation' && enabled === true && !state.automationConfig.enabled;
+  state.automationRequestDeadline = Date.now() + (state.automationInstalling ? 16 * 60_000 : 90_000);
+  $('automation-settings-error').textContent = '';
+  try {
+    if (!sendCommand({ type, request_id: requestId, ...(type === 'save_automation' ? { automation: { enabled, headless: $('automation-headless').checked, consentVersion: AUTOMATION_CONSENT_VERSION } } : {}) })) throw new Error('Connection unavailable');
+  } catch {
+    state.automationRequest = null;
+    state.automationInstalling = false;
+    $('automation-settings-error').textContent = '检查请求尚未发送，请恢复连接后重试。';
+  }
+  renderAutomation();
+}
+function checkAutomationOnOpen() {
+  if ((state.automationSettings || state.automation)?.installation?.status === 'installing') readAutomationSettings();
+  else sendAutomationOperation('check_automation');
+}
+function readAutomationSettings() {
+  if (!state.connected || state.automationReadRequest || state.automationRequest && !state.automationInstalling) return;
+  state.automationReadRequest = nextMcpRequestId();
+  state.automationReadDeadline = Date.now() + 15_000;
+  sendCommand({ type: 'get_automation', request_id: state.automationReadRequest });
+  renderAutomation();
+}
+$('automation-headless')?.addEventListener('change', renderAutomation);
+$('automation-enable')?.addEventListener('click', () => sendAutomationOperation('save_automation', true));
+$('automation-disable')?.addEventListener('click', () => sendAutomationOperation('save_automation', false));
+$('automation-check')?.addEventListener('click', () => sendAutomationOperation('check_automation'));
+$('automation-refresh')?.addEventListener('click', readAutomationSettings);
+$('automation-sync')?.addEventListener('click', () => {
+  if (!state.connected || state.isReadOnly) return;
+  state.automationSynced = false; sendCommand({ type: 'get_state' }); renderAutomation();
+});
+$('automation-device-check')?.addEventListener('click', () => sendAutomationOperation('check_automation'));
+$('automation-repair')?.addEventListener('click', () => sendAutomationOperation('repair_automation'));
+$('automation-permissions')?.addEventListener('click', () => sendAutomationOperation('request_automation_permissions'));
+function openAutomationGuide() {
+  $('composer-more-menu').open = false;
+  if (state.automationSetupRequest?.sessionId === state.sessionId) state.automationGuideOpen = true;
+  renderAutomation();
+  settingsBtn.click();
+  document.querySelector('.settings-tab[data-tab="system"]')?.click();
+}
+$('automation-open')?.addEventListener('click', openAutomationGuide);
+$('automation-guide-open')?.addEventListener('click', openAutomationGuide);
+$('automation-later')?.addEventListener('click', () => {
+  state.automationGuideOpen = false;
+  try { if (state.automationIntroKey) localStorage.setItem(state.automationIntroKey, 'dismissed'); } catch { /* Optional browser storage. */ }
+  renderAutomation();
+});
+$('automation-continue')?.addEventListener('click', () => {
+  renderAutomation();
+  if ($('automation-continue').disabled || state.automationSetupRequest?.sessionId !== state.sessionId) return;
+  if (messageInput.value.trim() || state.uploadedFiles.length) { addStatusMessage('已保留当前草稿，请先发送或清空草稿，再继续原任务。'); return; }
+  state.conversationMode = 'standard'; if ($('mode-selector')) $('mode-selector').value = 'standard';
+  if (!sendPrompt('电脑操作设置已完成，请继续此前的任务。先重新观察现场并核实上次动作结果，不能直接重放点击或支付。')) {
+    $('automation-guide-message').textContent = '尚未发送，请检查连接后重试。原任务仍保留。';
+    return;
+  }
+  state.automationConsumedSetupRequest = state.automationSetupRequest.requestId;
+  state.automationSetupRequest = null;
+  state.automationGuideOpen = false; renderAutomation();
+});
+setInterval(() => { if (state.paymentInteractions.size) renderAutomation(); }, 1000);
+function pollAutomationSettings() {
+  if (state.automationRequest && Date.now() >= state.automationRequestDeadline) {
+    state.automationRequest = null;
+    $('automation-settings-error').textContent = '等待响应超时，主机操作可能仍在继续。请先刷新状态或重新检查，不要重复安装。';
+    readAutomationSettings(); renderAutomation();
+  }
+  if (state.automationReadRequest && Date.now() >= state.automationReadDeadline) {
+    state.automationReadRequest = null;
+    $('automation-settings-error').textContent = '未能读取主机状态，请检查连接后重试。';
+    renderAutomation();
+  }
+  if (state.connected && !state.automationRequest && !state.automationReadRequest
+    && (state.automationSettings || state.automation)?.installation?.status === 'installing') readAutomationSettings();
+}
+setInterval(pollAutomationSettings, 3000);
+
 function updateActivityControls() {
   const transitioning = state.sessionTransition !== null;
   newSessionBtn.disabled = !state.connected || state.awaitingNewSession || state.pendingNewSessionUI || transitioning;
-  sendBtn.disabled = !state.connected || state.isBusy || state.isCompacting || transitioning || Boolean(mediaError());
+  sendBtn.disabled = !state.connected || state.isBusy || state.isCompacting || transitioning || Boolean(mediaError()) || currentPaymentInteractions().length > 0;
   abortBtn.disabled = !state.isBusy || state.isCompacting;
   compactBtn.disabled = !state.connected || state.isBusy || state.isCompacting || state.isReadOnly;
   if (uploadBtn) uploadBtn.disabled = !state.connected || state.isBusy || state.isCompacting || transitioning;
   if (modeSelector) modeSelector.disabled = transitioning;
   updateComposerModelControls();
+  renderSearchSetup();
 }
 
 function setConnectionStatus(status) {
+  const wasConnected = state.connected;
   state.connected = status === "connected";
+  if (!state.connected) { state.searchSetupSynced = false; state.searchSyncPending = false; clearTimeout(searchSyncTimer); }
+  renderSearchSettingsStatus();
+  if (!state.connected) { state.automationSynced = false; state.automationRequest = null; state.automationReadRequest = null; }
+  renderAutomation();
   if (!state.connected) {
     state.media = { image: false, video: false };
     updateMediaControls();
@@ -547,6 +847,7 @@ function setConnectionStatus(status) {
   }
   updateActivityControls();
   loadSessionList();
+  if (!wasConnected && state.connected && settingsModal.classList.contains('open') && document.querySelector('.settings-tab.active')?.dataset.tab === 'system') checkAutomationOnOpen();
 }
 
 function updateIndicators() {
@@ -755,146 +1056,119 @@ function appendThinkingSection(text, title) {
 
 // ─── Search Settings ─────────────────────────────────────────────────────────────
 
+function rememberSearchDraft() {
+  const provider = state.searchEditingProvider;
+  if (!provider) return;
+  const fields = {};
+  for (const field of SEARCH_PROVIDER_FIELDS[provider] || []) {
+    const input = $(`search-field-${field.key}`); if (input) fields[field.key] = input.value;
+  }
+  state.searchDrafts[provider] = fields;
+}
+function searchSettingsDirty() {
+  if (!state.searchSettings || !state.searchEditingProvider) return false;
+  const provider = state.searchEditingProvider;
+  const draft = state.searchDrafts[provider] || {};
+  const saved = state.allProviderConfigs[provider] || {};
+  return provider !== state.searchSettings.provider || Boolean(draft.api_key?.trim())
+    || Object.entries(draft).some(([key, value]) => key !== 'api_key' && value !== String(saved[key] ?? ''));
+}
+function renderSearchSettingsStatus() {
+  const busy = Boolean(state.searchSettingsBusy);
+  const node = $('search-settings-status');
+  node.replaceChildren();
+  if (busy) { const spinner = document.createElement('span'); spinner.className = 'spinner'; spinner.setAttribute('aria-hidden', 'true'); node.append(spinner); }
+  node.append(document.createTextNode(state.searchSettingsBusy === 'saving' ? '正在保存搜索设置…' : busy ? '正在读取搜索设置…'
+    : state.searchSettingsError || (searchSettingsDirty() ? '填写内容尚未保存。' : state.searchSettings?.configured ? '配置已保存。返回任务后点击“继续原任务”。' : '在服务商控制台获取 API Key，然后粘贴到下方。')));
+  node.setAttribute('role', state.searchSettingsError ? 'alert' : 'status');
+  node.dataset.error = String(Boolean(state.searchSettingsError));
+  $('search-settings-retry').disabled = busy || !state.connected;
+  if (searchProviderSelect) searchProviderSelect.disabled = busy || !state.searchSettings;
+  searchFieldsContainer.querySelectorAll('input,select').forEach(input => { input.disabled = busy; });
+  if (document.querySelector('.settings-tab.active')?.dataset.tab === 'search') saveSettingsBtn.disabled = busy || !state.connected || !state.searchSettings;
+  renderSearchSetup();
+}
 function renderSearchFields(providerName) {
   if (!searchFieldsContainer) return;
   const fields = SEARCH_PROVIDER_FIELDS[providerName] || [];
-  searchFieldsContainer.innerHTML = "";
-
-  // Get saved config for this provider from cache
-  const savedConfig = state.allProviderConfigs[providerName] || {};
-
+  state.searchEditingProvider = providerName;
+  searchFieldsContainer.replaceChildren();
+  const saved = state.allProviderConfigs[providerName] || {};
+  const draft = state.searchDrafts[providerName] || Object.fromEntries(fields.map(field => [field.key, field.key === 'api_key' ? '' : String(saved[field.key] ?? '')]));
+  state.searchDrafts[providerName] = draft;
+  const advanced = document.createElement('details'); advanced.className = 'search-settings-advanced';
+  const summary = document.createElement('summary'); summary.textContent = '高级设置 · 可选'; advanced.append(summary);
   for (const field of fields) {
-    const group = document.createElement("div");
-    group.className = "setting-group";
-    group.dataset.fieldKey = field.key;
-
-    const label = document.createElement("label");
-    label.textContent = field.label;
-    label.setAttribute("for", `search-field-${field.key}`);
-    group.appendChild(label);
-
-    let input;
-    if (field.type === "select") {
-      input = document.createElement("select");
-      input.id = `search-field-${field.key}`;
-      for (const opt of field.options) {
-        const option = document.createElement("option");
-        option.value = opt.value;
-        option.textContent = opt.label;
-        input.appendChild(option);
-      }
-      // Use saved value, or default, or field.default
-      if (savedConfig[field.key] !== undefined) {
-        input.value = String(savedConfig[field.key]);
-      } else if (field.default) {
-        input.value = field.default;
-      }
+    const group = document.createElement('div'); group.className = 'setting-group'; group.dataset.fieldKey = field.key;
+    const label = document.createElement('label'); label.textContent = field.key === 'cx' ? '搜索引擎 ID（cx）' : field.key === 'endpoint' ? '搜索 API 地址' : field.label;
+    label.setAttribute('for', `search-field-${field.key}`); group.append(label);
+    const input = document.createElement(field.type === 'select' ? 'select' : 'input'); input.id = `search-field-${field.key}`;
+    if (field.type === 'select') {
+      const blank = document.createElement('option'); blank.value = ''; blank.textContent = '使用默认值'; input.append(blank);
+      for (const opt of field.options) { const option = document.createElement('option'); option.value = opt.value; option.textContent = opt.label; input.append(option); }
     } else {
-      input = document.createElement("input");
-      input.type = field.type;  // "text" or "password"
-      input.id = `search-field-${field.key}`;
-      if (field.placeholder) input.placeholder = field.placeholder;
-      input.className = "skill-git-input";
-      // Use saved value if available
-      if (savedConfig[field.key] !== undefined) {
-        input.value = String(savedConfig[field.key]);
-      }
+      input.type = field.type; input.className = 'skill-git-input';
+      input.placeholder = field.key === 'api_key' ? saved.apiKeyConfigured ? '已保存，留空保持不变' : '粘贴 API Key' : field.placeholder || '';
     }
-    input.autocomplete = "off";
-    group.appendChild(input);
-
-    searchFieldsContainer.appendChild(group);
+    input.value = draft[field.key] ?? ''; input.autocomplete = 'off';
+    input.addEventListener('input', () => { rememberSearchDraft(); state.searchSettingsError = ''; renderSearchSettingsStatus(); });
+    group.append(input);
+    const required = field.key === 'api_key' || providerName === 'google' && field.key === 'cx' || providerName === 'custom' && field.key === 'endpoint';
+    (required ? searchFieldsContainer : advanced).append(group);
   }
+  if (advanced.children.length > 1) searchFieldsContainer.append(advanced);
 }
-
-async function loadSearchSettings() {
+async function searchSettingsRequest(method, body) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), method === 'POST' ? 30000 : 15000);
   try {
-    const resp = await authenticatedFetch("/api/search-settings");
-    const data = await resp.json();
-    const settings = data.settings || {};
-    const provider = settings.provider || "brave";
-    const activeProvider = settings.active_provider || provider;
-
-    // Cache all provider configs
-    state.allProviderConfigs = {};
-    const providers = settings.providers || {};
-    for (const [pName, pConfig] of Object.entries(providers)) {
-      state.allProviderConfigs[pName] = { ...pConfig };
-    }
-
-    // Set the active provider selector
-    const activeProviderSelect = document.getElementById("active-search-provider-select");
-    if (activeProviderSelect) activeProviderSelect.value = activeProvider;
-
-    // Set the editing provider selector
-    if (searchProviderSelect) searchProviderSelect.value = provider;
-    renderSearchFields(provider);
-
-    // Update current provider display
-    if (currentSearchProviderValue) {
-      currentSearchProviderValue.textContent = activeProvider;
-    }
-  } catch (err) {
-    console.error("Failed to load search settings:", err);
-  }
+    const resp = await authenticatedFetch('/api/search-settings', { method, signal: controller.signal,
+      ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}) });
+    const result = await resp.json();
+    if (!resp.ok || result.error || !result.search) throw new Error('Search settings unavailable');
+    return result.search;
+  } finally { clearTimeout(timer); }
 }
-
+function acceptSearchSettings(search, reset) {
+  state.searchSettings = search;
+  state.allProviderConfigs = Object.fromEntries(search.providers.map(item => [item.id, { ...item.fields, apiKeyConfigured: item.apiKeyConfigured }]));
+  if (reset) {
+    delete state.searchDrafts[search.provider];
+    searchProviderSelect.value = search.provider;
+    renderSearchFields(search.provider);
+  }
+  if (currentSearchProviderValue) currentSearchProviderValue.textContent = search.provider;
+}
+async function loadSearchSettings(force = false) {
+  if (state.searchSettingsBusy) return;
+  if (state.searchSettings && !force) { renderSearchSettingsStatus(); return; }
+  const hadSettings = Boolean(state.searchSettings);
+  rememberSearchDraft(); state.searchSettingsBusy = 'loading'; state.searchSettingsError = ''; renderSearchSettingsStatus();
+  try { acceptSearchSettings(await searchSettingsRequest('GET'), !hadSettings); }
+  catch { state.searchSettingsError = '读取失败或超时。请检查连接后点击“重新读取”，填写内容会保留。'; }
+  finally { state.searchSettingsBusy = ''; renderSearchSettingsStatus(); }
+}
 async function saveSearchSettings() {
-  const provider = searchProviderSelect?.value || "brave";
-  const fields = {};
-  const fieldDefs = SEARCH_PROVIDER_FIELDS[provider] || [];
-
-  for (const field of fieldDefs) {
-    const input = document.getElementById(`search-field-${field.key}`);
-    if (input) {
-      fields[field.key] = input.value.trim();
-    }
-  }
-
-  // Update local cache
-  state.allProviderConfigs[provider] = { ...fields };
-
+  if (!state.connected || state.searchSettingsBusy || !state.searchSettings) return;
+  rememberSearchDraft();
+  const provider = searchProviderSelect.value;
+  const draft = state.searchDrafts[provider] || {};
+  const fields = Object.fromEntries(Object.entries(draft).map(([key, value]) => [key, value.trim()]));
+  if (!fields.api_key) delete fields.api_key;
+  const missing = !fields.api_key && !state.allProviderConfigs[provider]?.apiKeyConfigured ? 'API Key'
+    : provider === 'google' && !fields.cx ? '搜索引擎 ID（cx）' : provider === 'custom' && !fields.endpoint ? '搜索 API 地址' : '';
+  if (missing) { state.searchSettingsError = `请填写${missing}。`; renderSearchSettingsStatus(); return; }
+  state.searchSettingsBusy = 'saving'; state.searchSettingsError = ''; state.searchSetupSynced = false; renderSearchSettingsStatus();
   try {
-    const resp = await authenticatedFetch("/api/search-settings", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ provider, fields }),
-    });
-    const result = await resp.json();
-    if (result.error) {
-    addStatusMessage(`${t('settings.searchSaveFailed')}: ${result.error}`);
-      return;
-    }
-    if (currentSearchProviderValue) {
-      // Show the active provider (which is the one we just saved)
-      currentSearchProviderValue.textContent = provider;
-    }
-    addStatusMessage(`${t('settings.searchSaved')} · ${provider}`);
-  } catch (err) {
-    addStatusMessage(`${t('settings.searchSaveFailed')}: ${err.message}`);
-  }
+    const result = await searchSettingsRequest('POST', { provider, fields });
+    acceptSearchSettings(result, true);
+    if (!result.configured) state.searchSettingsError = '设置已保存，仍缺少必要参数，请补全后再保存。';
+    syncSearchSession();
+  } catch { state.searchSettingsError = '保存未确认，填写内容已保留。请检查连接后重试保存。'; }
+  finally { state.searchSettingsBusy = ''; renderSearchSettingsStatus(); }
 }
-
-async function setActiveSearchProvider(activeProvider) {
-  try {
-    const resp = await authenticatedFetch("/api/active-search-provider", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ active_provider: activeProvider }),
-    });
-    const result = await resp.json();
-    if (result.error) {
-      addStatusMessage(`${t('settings.switchSearchFailed')}: ${result.error}`);
-      return;
-    }
-    if (currentSearchProviderValue) {
-      currentSearchProviderValue.textContent = activeProvider;
-    }
-    addStatusMessage(`${t('settings.switchedSearch')} · ${activeProvider}`);
-  } catch (err) {
-    addStatusMessage(`${t('settings.switchSearchFailed')}: ${err.message}`);
-  }
-}
+$('search-settings-retry')?.addEventListener('click', () => { void loadSearchSettings(true); });
+$('search-settings-return')?.addEventListener('click', () => { settingsModal.classList.remove('open'); state.searchSetupDismissed = ''; renderSearchSetup(); });
 
 // ─── External MCP Settings ────────────────────────────────────────────────────
 
@@ -1522,6 +1796,7 @@ function closeSkillMenu() {
 }
 
 function closeComposerMenus() {
+  $('composer-more-menu').open = false;
   closeSkillMenu();
   slashAutocomplete.style.display = 'none';
   closeComposerModelPanel(false);
@@ -1537,6 +1812,14 @@ skillDropdown.addEventListener('keydown', (event) => {
 // Click outside to close
 document.addEventListener('click', (e) => {
   if (skillDropdown && !skillDropdown.contains(e.target)) { closeSkillMenu(); }
+  if (!$('composer-more-menu').contains(e.target)) $('composer-more-menu').open = false;
+});
+$('composer-more-menu').addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    $('composer-more-menu').open = false;
+    $('composer-more-menu').querySelector('summary').focus();
+  }
 });
 
 // ─── Skills & Extensions ──────────────────────────────────────────────────────
@@ -1846,6 +2129,7 @@ document.querySelectorAll('.tab-btn[data-install-tab]').forEach(btn => {
 if (confirmInstallBtn) {
   confirmInstallBtn.addEventListener('click', async () => {
     const scope = document.querySelector('input[name="install-scope"]:checked')?.value || 'user';
+    const installUrl = '/api/skills/install?' + new URLSearchParams({ user: state.user, scope });
     const activeTab = document.querySelector('.tab-btn.active[data-install-tab]')?.dataset.installTab || 'git';
 
     if (activeTab === 'git') {
@@ -1854,10 +2138,10 @@ if (confirmInstallBtn) {
       confirmInstallBtn.disabled = true;
       confirmInstallBtn.textContent = t('common.loading') + '...';
       try {
-        const resp = await authenticatedFetch('/api/skills/install', {
+        const resp = await authenticatedFetch(installUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ source: 'git', url, scope, user: state.user }),
+          body: JSON.stringify({ source: 'git', url }),
         });
         const result = await resp.json();
         if (result.error) { addStatusMessage(`${t('common.error')}: ${result.error}`); return; }
@@ -1879,9 +2163,7 @@ if (confirmInstallBtn) {
       try {
         const formData = new FormData();
         formData.append('file', file);
-        formData.append('scope', scope);
-        formData.append('user', state.user);
-        const resp = await authenticatedFetch('/api/skills/install', { method: 'POST', body: formData });
+        const resp = await authenticatedFetch(installUrl, { method: 'POST', body: formData });
         const result = await resp.json();
         if (result.error) { addStatusMessage(`${t('common.error')}: ${result.error}`); return; }
         addStatusMessage(`${t('skills.installed')}: ${result.name}`);
@@ -2007,7 +2289,7 @@ function renderComposerModels(models) {
   composerModelSelect.replaceChildren(...choices.map(model => {
     const option = document.createElement('option');
     option.value = model.id;
-    option.textContent = model.id;
+    option.textContent = state.currentProvider === 'hedgehog' ? model.name?.trim() || model.id : model.id;
     return option;
   }));
   if (seen.has(state.currentModel)) composerModelSelect.value = state.currentModel;
@@ -2374,8 +2656,9 @@ function attemptReconnect() {
 }
 
 function sendCommand(command) {
-  if (!state.connected || !state.ws) return;
+  if (!state.connected || !state.ws || state.ws.readyState !== WebSocket.OPEN) return false;
   state.ws.send(JSON.stringify({ type: "rpc_command", command }));
+  return true;
 }
 
 function createPendingSend(text) {
@@ -2389,7 +2672,7 @@ function createPendingSend(text) {
 function sendPrompt(text) {
   // Allow sending with files even if text is empty.
   if (!text.trim() && state.uploadedFiles.length === 0) return;
-  if (state.sessionTransition !== null) return;
+  if (state.sessionTransition !== null || currentPaymentInteractions().length) return;
   const error = mediaError();
   if (error) { addStatusMessage(error); return; }
 
@@ -2431,14 +2714,13 @@ function sendPrompt(text) {
     return;
   }
 
-  doSendPrompt(pending);
+  return doSendPrompt(pending);
 }
 
 function doSendPrompt(pending) {
   const { text, files, mode } = pending;
   const error = mediaError(files);
   if (error) { addStatusMessage(error); return; }
-  state.lastMediaSend = { ...pending, sessionId: state.sessionId };
   const ordinaryFiles = files.filter(file => !file.kind || file.kind === "file");
   // Build final prompt text with file paths
   let finalText = text;
@@ -2446,6 +2728,17 @@ function doSendPrompt(pending) {
     const filePaths = ordinaryFiles.map(f => f.path).join(", ");
     finalText = `[attached files: ${filePaths}]\n${text}`;
   }
+
+  // Commit local UI and consume setup requests only after the socket accepts
+  // the prompt. A closed socket must leave the draft and retry entry intact.
+  const mediaFiles = files.filter(file => file.kind === "image" || file.kind === "video");
+  try {
+    if (!sendCommand({ type: "prompt", text: finalText, mode, ...(mediaFiles.length ? { attachments: mediaFiles } : {}) })) throw new Error('Connection unavailable');
+  } catch {
+    addStatusMessage('消息尚未发送，请检查连接后重试。草稿和原任务仍保留。');
+    return false;
+  }
+  state.lastMediaSend = { ...pending, sessionId: state.sessionId };
 
   // Show original text in user bubble with attachment indicator
   let displayText = text.trim();
@@ -2456,10 +2749,6 @@ function doSendPrompt(pending) {
   }
   const messageId = addMessage("user", displayText);
   renderMessageMedia(messageId, files);
-
-  // Preserve the mode selected at the original send boundary.
-  const mediaFiles = files.filter(file => file.kind === "image" || file.kind === "video");
-  sendCommand({ type: "prompt", text: finalText, mode, ...(mediaFiles.length ? { attachments: mediaFiles } : {}) });
 
   // Consume only the snapshot that was sent. Draft text or attachments added
   // while a Session transition was resolving belong to the next message.
@@ -2484,6 +2773,7 @@ function doSendPrompt(pending) {
     loadSessionList();  // Refresh to show new title
   }
   if (state.activePanel !== "chat") switchPanel("chat");
+  return true;
 }
 
 function sendNewSession() {
@@ -2536,47 +2826,157 @@ function switchToSession(sessionId) {
   sendCommand({ type: "switch_session", session_id: sessionId });
 }
 
-function renderSessionList(sessions, currentSessionId) {
-  const sessionList = document.getElementById("session-list");
-  if (!sessionList) return;
-  sessionList.innerHTML = "";
-  // Find current session's title from server data
-  const currentSessionData = sessions.find(s => s.id === currentSessionId);
-  if (currentSessionData?.title && !state.currentSessionTitle) {
-    state.currentSessionTitle = currentSessionData.title;
-  }
-  // Current session first
-  const currentLi = document.createElement("li");
-  currentLi.className = "session-item active";
-  currentLi.dataset.session = "current";
-  currentLi.setAttribute("aria-current", "true");
-  const currentName = state.currentSessionTitle || currentSessionData?.title || `${t('chat.currentSession')} (${currentSessionId?.slice(0, 8) || "..."})`;
-  currentLi.innerHTML = `<span class="session-name" title="${escapeHtml(currentName)}">${escapeHtml(currentName)}</span><span class="session-status ${state.connected ? 'connected' : 'disconnected'}">${state.connected ? t('chat.connected') : t('chat.disconnected')}</span>`;
-  sessionList.appendChild(currentLi);
-  updateChatTitle();
-  // History sessions
-  for (const s of sessions) {
-    if (s.id === currentSessionId) continue;  // Skip current session
-    const li = document.createElement("li");
-    li.className = "session-item";
-    li.dataset.session = s.id;
-    li.tabIndex = 0;
-    li.setAttribute("role", "button");
-    const title = s.title || `${t('chat.session')} ${s.id.slice(0, 8)}`;
-    const time = new Date(s.createdAt).toLocaleString("zh-CN", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-    li.innerHTML = `<span class="session-name" title="${escapeHtml(title)}">${escapeHtml(title)}</span><span class="session-time">${time}</span>`;
-    // Click handler to switch session
-    li.addEventListener("click", () => switchToSession(s.id));
-    li.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        switchToSession(s.id);
+const groupDialog = $("group-dialog");
+const groupName = $("group-name");
+const groupChoice = $("group-choice");
+let sessionGroups = [];
+let groupEdit = null;
+let groupSequence = 0;
+let groupTimer;
+const collapsedGroups = new Map();
+
+function openGroupEditor(operation, group, sessionId) {
+  if (groupDialog.open) return;
+  groupEdit = { operation, group_id: group?.id, session_id: sessionId };
+  $("group-title").textContent = t("groups." + operation) + (operation === "delete" ? " · " + group.name : "");
+  groupName.hidden = operation !== 'create' && operation !== 'rename';
+  groupName.value = group?.name || "";
+  groupChoice.hidden = operation !== "move";
+  groupChoice.replaceChildren(new Option(t('groups.none'), ''), ...sessionGroups.map(g => new Option(g.name, g.id)));
+  groupChoice.value = group?.id || "";
+  $("group-description").hidden = operation !== "delete";
+  setGroupBusy(false);
+  groupDialog.showModal();
+  if (!groupName.hidden) { groupName.focus(); groupName.select(); }
+  else if (!groupChoice.hidden) groupChoice.focus();
+}
+
+function setGroupBusy(busy, error = '') {
+  clearInterval(groupTimer);
+  groupChoice.disabled = groupName.disabled = $("group-cancel").disabled = busy;
+  $("group-save").disabled = busy || (!groupName.hidden && !groupName.value.trim());
+  $("group-status").textContent = error;
+  if (busy) {
+    const started = Date.now();
+    const tick = () => {
+      const elapsed = Math.floor((Date.now() - started) / 1000);
+      $("group-status").textContent = t("groups.saving") + " " + elapsed + "s";
+      if (elapsed >= 15) {
+        setGroupBusy(false, t("groups.failed"));
+        loadSessionList();
       }
-    });
-    sessionList.appendChild(li);
+    };
+    tick();
+    groupTimer = setInterval(tick, 1000);
   }
 }
 
+$("create-group").onclick = () => openGroupEditor("create");
+groupName.oninput = () => setGroupBusy(false);
+$("group-cancel").onclick = () => groupDialog.close();
+groupDialog.oncancel = event => { if (groupName.disabled) event.preventDefault(); };
+groupDialog.onclose = () => { groupEdit = null; clearInterval(groupTimer); };
+$("group-form").onsubmit = event => {
+  event.preventDefault();
+  if (!groupEdit || $("group-save").disabled) return;
+  groupEdit.request_id = ++groupSequence;
+  setGroupBusy(true);
+  if (!sendCommand({ type: 'session_group', ...groupEdit,
+    ...(!groupChoice.hidden && { group_id: groupChoice.value || null }),
+    ...(!groupName.hidden && { name: groupName.value.trim() }) })) {
+    setGroupBusy(false, t("groups.failed"));
+  }
+};
+
+function groupAction(text, label, action) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'group-action';
+  button.title = label;
+  button.setAttribute('aria-label', label);
+  button.textContent = text;
+  button.onclick = action;
+  return button;
+}
+
+function renderSessionList(sessions, currentSessionId, groups = [], membership = {}) {
+  const list = $("session-list");
+  if (!list) return;
+  list.replaceChildren();
+  sessionGroups = groups;
+  const current = sessions.find(s => s.id === currentSessionId) || { id: currentSessionId };
+  if (current.title && !state.currentSessionTitle) state.currentSessionTitle = current.title;
+  const buckets = new Map(groups.map(group => [group.id, []]));
+  const other = [];
+  for (const s of [current, ...sessions.filter(s => s.id !== currentSessionId)]) {
+    (buckets.get(membership[s.id]) || other).push(s);
+  }
+  const addSession = (parent, s, group) => {
+    const active = s === current;
+    const li = document.createElement('li');
+    li.className = 'group-session';
+    const item = document.createElement('div');
+    item.className = 'session-item' + (active ? ' active' : '');
+    item.dataset.session = active ? 'current' : s.id;
+    const title = document.createElement('span');
+    title.className = 'session-name';
+    title.textContent = (active ? state.currentSessionTitle : s.title) ||
+      t(active ? 'chat.currentSession' : 'chat.session') + ' ' + (s.id || '').slice(0, 8);
+    title.title = title.textContent;
+    const detail = document.createElement('span');
+    detail.className = active ? 'session-status' : 'session-time';
+    if (active) {
+      item.setAttribute('aria-current', 'true');
+      detail.textContent = state.connected ? t('chat.connected') : t('chat.disconnected');
+    } else {
+      detail.textContent = new Date(s.createdAt).toLocaleString(currentLang, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+      item.tabIndex = 0;
+      item.setAttribute('role', 'button');
+      item.onclick = () => switchToSession(s.id);
+      item.onkeydown = event => {
+        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); item.click(); }
+      };
+    }
+    item.append(title, detail);
+    li.append(item);
+    if (groups.length && s.id) li.append(groupAction('⋯', t('groups.move') + ' · ' + title.textContent,
+      () => openGroupEditor('move', group, s.id)));
+    parent.append(li);
+  };
+  for (const group of groups) {
+    const rows = buckets.get(group.id);
+    const container = document.createElement('li');
+    const head = document.createElement('div');
+    head.className = 'group-header';
+    const body = document.createElement('ul');
+    body.className = 'session-list';
+    const toggle = groupAction('', group.name, () => {
+      collapsedGroups.set(group.id, !body.hidden);
+      show(!body.hidden);
+    });
+    toggle.classList.add('group-toggle');
+    function show(hidden) {
+      body.hidden = hidden;
+      toggle.setAttribute('aria-expanded', String(!hidden));
+      toggle.textContent = (hidden ? '▸ ' : '▾ ') + group.name + ' (' + rows.length + ')';
+    }
+    show(collapsedGroups.get(group.id) ?? (group.name === 'Hedgehog-GW' && !rows.includes(current)));
+    head.append(toggle,
+      groupAction('✎', t('groups.rename') + ' · ' + group.name, () => openGroupEditor('rename', group)),
+      groupAction('×', t('groups.delete') + ' · ' + group.name, () => openGroupEditor('delete', group)));
+    for (const s of rows) addSession(body, s, group);
+    container.append(head, body);
+    list.append(container);
+  }
+  if (groups.length && other.length) {
+    const label = document.createElement('li');
+    label.className = 'section-title';
+    label.textContent = t('groups.none');
+    list.append(label);
+  }
+  for (const s of other) addSession(list, s);
+  updateChatTitle();
+}
 // ─── RPC Event Handling ───────────────────────────────────────────────────────
 
 function buildDownloadFilename(filePath, sessionId) {
@@ -2897,9 +3297,14 @@ if (tokenStatsModal) {
   });
 }
 
-function updateToolCapabilities(tools) {
-  if (!Array.isArray(tools)) return;
-  state.capabilities = { ...state.capabilities, builtin_tools: tools };
+function updateRuntimeCapabilities({ builtin_tools: tools, installed_skills: skills } = {}) {
+  if (!Array.isArray(tools) && !Array.isArray(skills)) return;
+  state.capabilities = { ...state.capabilities };
+  if (Array.isArray(tools)) state.capabilities.builtin_tools = tools;
+  if (Array.isArray(skills)) {
+    state.capabilities.installed_skills = skills;
+    renderSkills(state.capabilities);
+  }
   renderCapabilities(state.capabilities);
 }
 
@@ -2932,21 +3337,61 @@ function updateSystemConfigControls(capabilities) {
     if (maxTurnsInput && sysCfg.subagentMaxTurns !== undefined) {
       maxTurnsInput.value = String(sysCfg.subagentMaxTurns);
     }
-    const memoryToggle = document.getElementById("memory-enabled-toggle");
-    if (memoryToggle && sysCfg.memoryEnabled !== undefined) {
-      memoryToggle.checked = sysCfg.memoryEnabled;
-    }
-    const memoryUrlInput = document.getElementById("memory-mcp-kb-url");
-    if (memoryUrlInput && sysCfg.memoryMcpKbUrl !== undefined) {
-      memoryUrlInput.value = String(sysCfg.memoryMcpKbUrl);
-    }
+
   }
 }
 
 function handleRpcEvent(event) {
+  if (event.capabilities?.search && !(event._serverInit && state.reconnectTarget)) {
+    state.searchSetup = event.capabilities.search;
+    state.searchSetupSynced = true; state.searchSyncPending = false; clearTimeout(searchSyncTimer);
+  }
+  if (event.type === 'search_setup_status') {
+    if (event.session_id && state.sessionId && event.session_id !== state.sessionId) return;
+    state.searchSetup = event.search; state.searchSetupSynced = true; state.searchSyncPending = false; clearTimeout(searchSyncTimer); renderSearchSetup(); return;
+  }
+  if (event.capabilities?.automation && !(event._serverInit && state.reconnectTarget)) applyAutomationSnapshot(event.capabilities.automation, event.session_id || state.sessionId);
+  if (event.type === 'automation_status') {
+    // Settings/install snapshots do not own the running Session's approvals.
+    if (event.request_id === undefined) {
+      if (event.session_id && state.sessionId && event.session_id !== state.sessionId) return;
+      applyAutomationSnapshot(event.automation); renderAutomation(); return;
+    }
+    const readOnly = event.request_id === state.automationReadRequest;
+    if (!readOnly && event.request_id !== state.automationRequest) return;
+    applyAutomationSettings(event.automation, readOnly);
+    if (event.config) { state.automationConfig = event.config; $('automation-headless').checked = event.config.headless === true; }
+    if (event.request_id === state.automationRequest && event.pending !== true) {
+      state.automationChecked = state.automationOperation === 'check_automation';
+      state.automationRequest = null; state.automationReadRequest = null;
+    }
+    if (readOnly && event.pending !== true) state.automationReadRequest = null;
+    $('automation-settings-error').textContent = ''; renderAutomation(); return;
+  }
+  if (event.type === 'automation_error') {
+    if (event.request_id !== state.automationRequest && event.request_id !== state.automationReadRequest) return;
+    const installationFailed = event.request_id === state.automationRequest && ['save_automation', 'repair_automation'].includes(state.automationOperation);
+    if (event.request_id === state.automationRequest) state.automationRequest = null;
+    if (event.request_id === state.automationReadRequest) state.automationReadRequest = null;
+    if (state.automationSettings && installationFailed) state.automationSettings = { ...state.automationSettings, installation: { status: 'failed', error: event.error || '自动操作设置失败' } };
+    $('automation-settings-error').textContent = event.error || '自动操作设置失败'; renderAutomation(); return;
+  }
+  if (event.type === 'interaction_required' || event.type === 'interaction_resolved') {
+    acceptPaymentInteraction(event.interaction); renderAutomation(); updateActivityControls(); return;
+  }
+  if (event.type === 'automation_task_required') {
+    addStatusMessage(event.message || '电脑与浏览器自动操作需要通过 Work/Task 任务执行。请使用长任务继续。'); return;
+  }
+  if (event.type === 'error' && event.command_type === 'respond_interaction') {
+    for (const [key, value] of state.paymentResponses) if (value.status === 'busy') state.paymentResponses.set(key, { ...value, status: 'uncertain' });
+    $('automation-settings-error').textContent = event.error || '确认结果未同步';
+    sendCommand({ type: 'get_state' }); renderAutomation(); return;
+  }
+
   if (event.type === 'settings_saved' || event.type === 'config_reloaded') {
-    updateToolCapabilities(event.builtin_tools);
+    updateRuntimeCapabilities(event);
     updateSystemConfigControls(event);
+    if (event.type === "config_reloaded") return;
   }
   if (handleComposerModels(event)) return;
   switch (event.type) {
@@ -3005,7 +3450,7 @@ function handleRpcEvent(event) {
       }
       if (!provisionalReconnect && event.session_id) state.sessionId = event.session_id;
       // On reconnect, preserve existing UI state (reconnect ready event has incomplete capabilities)
-      if (event._reconnect) updateToolCapabilities(event.capabilities?.builtin_tools);
+      if (event._reconnect) updateRuntimeCapabilities(event.capabilities);
       if (!event._reconnect) {
         state.capabilities = event.capabilities;
         if (!provisionalReconnect) {
@@ -3342,14 +3787,11 @@ function handleRpcEvent(event) {
 
     case "skill_installed":
       addStatusMessage(`${t('skills.skillInstalled')}: ${event.name}`);
-      if (state.capabilities) {
-        if (!state.capabilities.installed_skills) state.capabilities.installed_skills = [];
-        state.capabilities.installed_skills.push(event.name);
-        renderSkills(state.capabilities);
-      }
+      updateRuntimeCapabilities(event);
       break;
 
     case "skill_install_skipped":
+      updateRuntimeCapabilities(event);
       addStatusMessage(`技能 ${event.name} 已安装 v${event.existingVer}，上传版本 v${event.incomingVer} 不更新，已跳过。`);
       break;
 
@@ -3457,8 +3899,16 @@ function handleRpcEvent(event) {
       loadSessionList();
       break;
     }
+    case "session_group_error":
+      if (groupEdit && event.request_id === groupEdit.request_id)
+        setGroupBusy(false, t(event.reason === "invalid_name" ? "groups.invalid" : "groups.failed"));
+      break;
     case "session_list": {
-      renderSessionList(event.sessions || [], event.current_session_id);
+      if (groupEdit?.request_id && event.request_id === groupEdit.request_id) {
+        setGroupBusy(false);
+        groupDialog.close();
+      }
+      renderSessionList(event.sessions || [], event.current_session_id, event.groups, event.membership);
       break;
     }
     case "session_switched": {
@@ -3741,6 +4191,7 @@ function handleRpcEvent(event) {
     }
     default: console.log("Unhandled event:", event);
   }
+  renderAutomation();
 }
 
 function renderTodoList(tasks) {
@@ -4147,6 +4598,7 @@ settingsBtn.addEventListener("click", () => {
   state.auditUserModified = false; // Reset audit modification tracking for this session
   prefillAuditSettings();
   settingsModal.classList.add("open");
+  if (document.querySelector('.settings-tab.active')?.dataset.tab === 'system') checkAutomationOnOpen();
 });
 closeSettingsBtn.addEventListener("click", () => settingsModal.classList.remove("open"));
 settingsModal.addEventListener("click", (e) => { if (e.target === settingsModal) settingsModal.classList.remove("open"); });
@@ -4157,9 +4609,11 @@ document.querySelectorAll(".settings-tab").forEach((tab) => {
     const tabName = tab.dataset.tab;
     document.querySelectorAll(".settings-tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === tabName));
     document.querySelectorAll(".settings-tab-panel").forEach((p) => p.classList.toggle("active", p.dataset.tab === tabName));
+    if (tabName !== "search" && !state.pendingLlmSettings) saveSettingsBtn.disabled = !state.connected;
     // Load search settings when switching to search tab
     if (tabName === "search") loadSearchSettings();
     if (tabName === "external-mcp") loadMcpServers();
+    if (tabName === "system") checkAutomationOnOpen();
   });
 });
 
@@ -4177,15 +4631,9 @@ reloadMcpServersBtn?.addEventListener("click", () => {
 // Search provider change → re-render dynamic fields with cached values
 if (searchProviderSelect) {
   searchProviderSelect.addEventListener("change", () => {
+    rememberSearchDraft();
     renderSearchFields(searchProviderSelect.value);
-  });
-}
-
-// Active search provider change → save immediately
-const activeProviderSelect = document.getElementById("active-search-provider-select");
-if (activeProviderSelect) {
-  activeProviderSelect.addEventListener("change", () => {
-    setActiveSearchProvider(activeProviderSelect.value);
+    renderSearchSettingsStatus();
   });
 }
 
@@ -4452,8 +4900,6 @@ saveSettingsBtn.addEventListener("click", () => {
         compressorEnabled: compressorToggle ? compressorToggle.checked : false,
         compressThreshold: (() => { const v = thresholdInput ? parseInt(thresholdInput.value, 10) : NaN; return Number.isFinite(v) && v > 0 ? v : 5000; })(),
         subagentMaxTurns: (() => { const v = maxTurnsInput ? parseInt(maxTurnsInput.value, 10) : NaN; return Number.isFinite(v) && v > 0 ? v : 50; })(),
-        memoryEnabled: (() => { const el = document.getElementById("memory-enabled-toggle"); return el ? el.checked : false; })(),
-        memoryMcpKbUrl: (() => { const el = document.getElementById("memory-mcp-kb-url"); return el ? el.value.trim() : ""; })(),
       },
     });
     return;

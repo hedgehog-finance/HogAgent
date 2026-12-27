@@ -36,8 +36,8 @@
 
 import { Type, type Static } from "@sinclair/typebox";
 import { readFileSync, existsSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
+import { getSystemDir } from "../config.ts";
 import type { AgentTool, AgentToolResult } from "../vendor/agent/types.ts";
 
 // ─── Schema ──────────────────────────────────────────────────────────────────
@@ -81,12 +81,14 @@ function loadSearchSettings(): SearchSettings {
   if (settingsLoaded) return cachedSettings ?? {};
   settingsLoaded = true;
 
-  const settingsPath = settingsPathOverride || join(homedir(), ".hogagent", "search_settings.json");
+  const settingsPath = settingsPathOverride || join(getSystemDir(), "search_settings.json");
   if (!existsSync(settingsPath)) return {};
 
   try {
     const content = readFileSync(settingsPath, "utf-8");
-    cachedSettings = JSON.parse(content) as SearchSettings;
+    const parsed: unknown = JSON.parse(content.replace(/^\uFEFF/, ''));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    cachedSettings = parsed as SearchSettings;
     return cachedSettings;
   } catch {
     return {};
@@ -106,6 +108,22 @@ function getConfig(key: string, envVar?: string, defaultVal?: string): string | 
   return defaultVal;
 }
 
+const SEARCH_OPTIONS: Record<string, Record<string, string>> = {
+  custom: { endpoint: "" },
+  google: { cx: "" },
+  bocha: { endpoint: "https://api.bochaai.com/v1/web-search", freshness: "noLimit", categories: "" },
+  metaso: { endpoint: "https://api.metaso.cn/search", mode: "simple", range: "all_web" },
+  zhipu: { base_url: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4-flash" },
+  volcengine: { endpoint: "https://ark.cn-beijing.volces.com/api/v3/chat/completions", model: "doubao-pro-latest" },
+};
+
+export function searchOptionDefault(provider: string, key: string): string | undefined {
+  const fallback = SEARCH_OPTIONS[provider]?.[key];
+  if (typeof fallback !== "string") return undefined;
+  const prefix = provider === "custom" || provider === "google" ? "SEARCH" : provider.toUpperCase();
+  return process.env[`HOGAGENT_${prefix}_${key.toUpperCase()}`] || fallback;
+}
+
 /** Get provider-specific config: JSON providers.{name}.{key} > env var > default */
 function getProviderConfig(providerName: string, key: string, envVar?: string, defaultVal?: string): string | undefined {
   const settings = loadSearchSettings();
@@ -115,10 +133,10 @@ function getProviderConfig(providerName: string, key: string, envVar?: string, d
     return String(settings.providers[providerName][key]);
   }
 
-  // 2. Check env var
+  if (providerName === getProviderName() && settings[key] !== undefined) return String(settings[key]);
   if (envVar && process.env[envVar]) return process.env[envVar];
 
-  return defaultVal;
+  return searchOptionDefault(providerName, key) ?? defaultVal;
 }
 
 // ─── Search Provider Interface ───────────────────────────────────────────────
@@ -288,7 +306,7 @@ class BochaSearchProvider implements SearchProvider {
   private categories: string[];
   constructor(apiKey: string, endpoint: string, freshness: string, categories: string[]) {
     this.apiKey = apiKey;
-    this.endpoint = endpoint || "https://api.bochaai.com/v1/web-search";
+    this.endpoint = endpoint || SEARCH_OPTIONS.bocha.endpoint;
     this.freshness = freshness || "noLimit";
     this.categories = categories;
   }
@@ -338,7 +356,7 @@ class MetasoSearchProvider implements SearchProvider {
     this.apiKey = apiKey;
     this.mode = mode || "simple";
     this.range = range || "all_web";
-    this.endpoint = endpoint || "https://api.metaso.cn/search";
+    this.endpoint = endpoint || SEARCH_OPTIONS.metaso.endpoint;
   }
 
   async search(query: string, numResults: number, _language: string): Promise<SearchResult[]> {
@@ -391,7 +409,7 @@ class ZhipuSearchProvider implements SearchProvider {
   constructor(apiKey: string, model: string, baseUrl: string) {
     this.apiKey = apiKey;
     this.model = model || "glm-4-flash";
-    this.baseUrl = baseUrl || "https://open.bigmodel.cn/api/paas/v4";
+    this.baseUrl = baseUrl || SEARCH_OPTIONS.zhipu.base_url;
   }
 
   async search(query: string, numResults: number, _language: string): Promise<SearchResult[]> {
@@ -458,7 +476,7 @@ class VolcengineSearchProvider implements SearchProvider {
   constructor(apiKey: string, model: string, endpoint: string) {
     this.apiKey = apiKey;
     this.model = model || "doubao-pro-latest";
-    this.endpoint = endpoint || "https://ark.cn-beijing.volces.com/api/v3/chat/completions";
+    this.endpoint = endpoint || SEARCH_OPTIONS.volcengine.endpoint;
   }
 
   async search(query: string, numResults: number, _language: string): Promise<SearchResult[]> {
@@ -505,87 +523,89 @@ class VolcengineSearchProvider implements SearchProvider {
 // ─── Provider Factory ────────────────────────────────────────────────────────
 
 /** Get provider name (normalized to lowercase) */
-function getProviderName(): string {
+export function getProviderName(): string {
   return (getConfig("provider", "HOGAGENT_SEARCH_PROVIDER", "custom") || "custom").toLowerCase();
 }
 
-/** Check if any search provider is configured */
-function hasSearchConfig(): boolean {
+/** Resolve credentials against the selected destination before either probing readiness or issuing a request. */
+function searchKey(provider: string): string {
   const settings = loadSearchSettings();
+  const saved = settings.providers?.[provider]?.api_key ?? (provider === getProviderName() ? settings.api_key : undefined);
+  if (typeof saved === "string") return saved;
+  const field = provider === "zhipu" ? "base_url" : "endpoint";
+  const fallback = searchOptionDefault(provider, field);
+  if (fallback !== undefined && getProviderConfig(provider, field) !== fallback) return "";
+  const specific = process.env[`HOGAGENT_${provider.toUpperCase()}_API_KEY`];
+  if (specific) return specific;
+  return provider === (process.env.HOGAGENT_SEARCH_PROVIDER || "custom").toLowerCase()
+    ? process.env.HOGAGENT_SEARCH_API_KEY || "" : "";
+}
 
-  // JSON settings: check top-level api_key or any provider configured
-  if (settings.api_key) return true;
-  if (settings.providers) {
-    for (const provider of Object.values(settings.providers)) {
-      if (provider.api_key) return true;
-    }
-  }
+export function hasSearchApiKey(provider: string): boolean {
+  return Boolean(searchKey(provider).trim());
+}
 
-  // Env vars: generic key
-  if (process.env["HOGAGENT_SEARCH_API_KEY"]) return true;
-  // Chinese provider keys
-  if (process.env["HOGAGENT_ZHIPU_API_KEY"]) return true;
-  if (process.env["HOGAGENT_VOLCENGINE_API_KEY"]) return true;
-  if (process.env["HOGAGENT_BOCHA_API_KEY"]) return true;
-  if (process.env["HOGAGENT_METASO_API_KEY"]) return true;
-  return false;
+/** Check the selected provider's local prerequisites; this does not probe its API. */
+export function hasSearchConfig(): boolean {
+  const provider = getProviderName();
+  if (!ALL_PROVIDERS.includes(provider)) return false;
+  const key = searchKey(provider);
+  if (!key?.trim()) return false;
+  if (provider === 'google') return Boolean(getProviderConfig(provider, 'cx', 'HOGAGENT_SEARCH_CX')?.trim());
+  if (provider === 'custom') return Boolean((getProviderConfig(provider, 'endpoint'))?.trim());
+  return true;
 }
 
 function createSearchProvider(): SearchProvider {
   const providerName = getProviderName();
-  const genericKey = getConfig("api_key", "HOGAGENT_SEARCH_API_KEY", "") || "";
+  const key = searchKey(providerName);
 
   switch (providerName) {
     // ── International providers ──
     case "brave":
-      return new BraveSearchProvider(getProviderConfig("brave", "api_key", "HOGAGENT_SEARCH_API_KEY") || genericKey);
+      return new BraveSearchProvider(key);
     case "you":
-      return new YouSearchProvider(getProviderConfig("you", "api_key", "HOGAGENT_SEARCH_API_KEY") || genericKey);
+      return new YouSearchProvider(key);
     case "tavily":
-      return new TavilySearchProvider(getProviderConfig("tavily", "api_key", "HOGAGENT_SEARCH_API_KEY") || genericKey);
+      return new TavilySearchProvider(key);
     case "serpapi":
-      return new SerpApiProvider(getProviderConfig("serpapi", "api_key", "HOGAGENT_SEARCH_API_KEY") || genericKey);
+      return new SerpApiProvider(key);
     case "bing":
-      return new BingSearchProvider(getProviderConfig("bing", "api_key", "HOGAGENT_SEARCH_API_KEY") || genericKey);
+      return new BingSearchProvider(key);
     case "google": {
-      const key = getProviderConfig("google", "api_key", "HOGAGENT_SEARCH_API_KEY") || genericKey;
       const cx = getProviderConfig("google", "cx", "HOGAGENT_SEARCH_CX") || "";
       return new GoogleCustomSearchProvider(key, cx);
     }
 
     // ── Chinese providers ──
     case "bocha": {
-      const key = getProviderConfig("bocha", "api_key", "HOGAGENT_BOCHA_API_KEY") || genericKey;
       const ep = getProviderConfig("bocha", "endpoint", "HOGAGENT_BOCHA_ENDPOINT", "") || "";
-      const freshness = getProviderConfig("bocha", "freshness", "HOGAGENT_BOCHA_FRESHNESS", "noLimit") || "noLimit";
-      const catRaw = getProviderConfig("bocha", "categories", "HOGAGENT_BOCHA_CATEGORIES", "") || "";
+      const freshness = getProviderConfig("bocha", "freshness")!;
+      const catRaw = getProviderConfig("bocha", "categories")!;
       const categories = typeof catRaw === "string" ? catRaw.split(",").map((s) => s.trim()).filter(Boolean) : (Array.isArray(catRaw) ? catRaw : []);
       return new BochaSearchProvider(key, ep, freshness, categories);
     }
     case "metaso": {
-      const key = getProviderConfig("metaso", "api_key", "HOGAGENT_METASO_API_KEY") || genericKey;
-      const mode = getProviderConfig("metaso", "mode", "HOGAGENT_METASO_MODE", "simple") || "simple";
-      const range = getProviderConfig("metaso", "range", "HOGAGENT_METASO_RANGE", "all_web") || "all_web";
+      const mode = getProviderConfig("metaso", "mode")!;
+      const range = getProviderConfig("metaso", "range")!;
       const ep = getProviderConfig("metaso", "endpoint", "HOGAGENT_METASO_ENDPOINT", "") || "";
       return new MetasoSearchProvider(key, mode, range, ep);
     }
     case "zhipu": {
-      const key = getProviderConfig("zhipu", "api_key", "HOGAGENT_ZHIPU_API_KEY") || genericKey;
-      const model = getProviderConfig("zhipu", "model", "HOGAGENT_ZHIPU_MODEL", "glm-4-flash") || "glm-4-flash";
+      const model = getProviderConfig("zhipu", "model")!;
       const baseUrl = getProviderConfig("zhipu", "base_url", "HOGAGENT_ZHIPU_BASE_URL", "") || "";
       return new ZhipuSearchProvider(key, model, baseUrl);
     }
     case "volcengine": {
-      const key = getProviderConfig("volcengine", "api_key", "HOGAGENT_VOLCENGINE_API_KEY") || genericKey;
-      const model = getProviderConfig("volcengine", "model", "HOGAGENT_VOLCENGINE_MODEL", "doubao-pro-latest") || "doubao-pro-latest";
+      const model = getProviderConfig("volcengine", "model")!;
       const ep = getProviderConfig("volcengine", "endpoint", "HOGAGENT_VOLCENGINE_ENDPOINT", "") || "";
       return new VolcengineSearchProvider(key, model, ep);
     }
     // ── Custom ──
     case "custom":
     default: {
-      const endpoint = getConfig("endpoint", "HOGAGENT_SEARCH_ENDPOINT", "") || "";
-      return new CustomSearchProvider(genericKey, endpoint);
+      const endpoint = getProviderConfig('custom', 'endpoint') || "";
+      return new CustomSearchProvider(key, endpoint);
     }
   }
 }
@@ -607,7 +627,7 @@ function formatResults(results: SearchResult[]): string {
 
 // ─── All Provider Names ──────────────────────────────────────────────────────
 
-const ALL_PROVIDERS = [
+export const ALL_PROVIDERS = [
   "brave", "you", "tavily", "serpapi", "bing", "google", "custom",
   "zhipu", "volcengine", "bocha", "metaso",
 ];
@@ -634,24 +654,7 @@ export function createWebSearchTool(): AgentTool {
       // Check configuration — need either generic key or provider-specific key
       if (!hasSearchConfig()) {
         const message = [
-          "Web search is not configured.",
-          "",
-          "To enable web search, set the following environment variables:",
-          `  HOGAGENT_SEARCH_PROVIDER=<${ALL_PROVIDERS.join("|")}>`,
-          "",
-          "For international providers (brave/you/tavily/serpapi/bing):",
-          "  HOGAGENT_SEARCH_API_KEY=<your-api-key>",
-          "",
-          "For 'google' provider:",
-          "  HOGAGENT_SEARCH_API_KEY + HOGAGENT_SEARCH_CX=<custom-search-engine-id>",
-          "For 'custom' provider:",
-          "  HOGAGENT_SEARCH_API_KEY + HOGAGENT_SEARCH_ENDPOINT=<search-api-url>",
-          "",
-          "For Chinese providers (use HOGAGENT_ prefix):",
-          "  bocha:     HOGAGENT_BOCHA_API_KEY (+FRESHNESS/CATEGORIES optional)",
-          "  metaso:    HOGAGENT_METASO_API_KEY (+MODE/RANGE optional)",
-          "  zhipu:     HOGAGENT_ZHIPU_API_KEY (+MODEL/BASE_URL optional)",
-          "  volcengine: HOGAGENT_VOLCENGINE_API_KEY (+MODEL/ENDPOINT optional)",
+          "The selected web_search provider is not configured. Check available search Skills and MCP/tools first; web_fetch/fetch only reads known URLs and is not search. If no usable search capability exists, preserve the task and guide the user to the search settings card or existing search settings page, then wait for setup. Do not request API keys in chat or edit credentials yourself.",
         ].join("\n");
 
         return {

@@ -38,13 +38,13 @@ export function createHogAgentContext(
   return {
     async registerTool(tool: unknown, registration = { source: "extension" }): Promise<void> {
       const agentTools = (Array.isArray(tool) ? tool : [tool]) as AgentTool[];
-      await toolRegistry.registerOnHarness(harnessRef.current, agentTools, registration);
+      await toolRegistry.registerOnHarness(() => harnessRef.current, agentTools, registration);
       log.info("Tools registered", { names: agentTools.map(tool => tool.name) });
     },
 
     async unregisterTool(name: string, ...additionalNames: string[]): Promise<void> {
       const names = [name, ...additionalNames];
-      await toolRegistry.unregisterFromHarness(harnessRef.current, names);
+      await toolRegistry.unregisterFromHarness(() => harnessRef.current, names);
       log.info("Tools unregistered", { names });
     },
 

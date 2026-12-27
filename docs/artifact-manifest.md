@@ -48,9 +48,11 @@ HogAgent 通过 `supports_gateway_projects` 接入正式 Development 绑定和�
 - 本轮符合兜底的不同格式、不同版本都保留，包括标记 superseded 的现存版本。稳定排序，每批最多 50 个，不做总量截断，逐文件报告失败。
 - `data-index.md` 等伴随材料由明确清单选择。没有候选时只提示缺少成果，不额外调用模型造文件。
 
+正式报告的本地图片和其他依赖必须一并选择交付。`temp-*`、`tmp-*`、`draft-*`、`log-*`、`sub-output-*` 即使进入 `selected_files` 仍不可交付；保留临时源文件，另存为 `final-output-evidence.png` 等正式附件，再更新报告相对引用。交付前核对文件存在、可读、角色可交付及附件清单完整性；不能以 Markdown 语法正确或文件存在宣称附件已交付。精确文件名要求或锁定策略冲突须如实报告，不能绕过角色保护。项目继续使用其运行时布局和交付 API。
+
 ## 来源注释
 
-实际落盘的原生 web_fetch 和 Skills 写 `.hedgehog/artifact-origins/<pathHash>.<contentSha256>.json`，只含 schema_version、根内相对 path、内容 sha256 和脱敏 origin。按文件及内容区分的独立原子注释避免跨进程共享 JSON 更新丢失；注释从不参与文件发现。
+实际落盘的原生 web_fetch 和 Skills 写 `.hedgehog/artifact-origins/<shortHash>.json`，只含 schema_version、根内相对 path、内容 sha256 和脱敏 origin。按文件及内容区分的独立原子注释避免跨进程共享 JSON 更新丢失；注释从不参与文件发现。
 
 scanner 先发现业务文件，再读取与内容匹配的注释。继续兼容旧 `artifact-origins.json` 和旧 Manifest origin；旧表用于首次索引，后续仅保留未变文件上已有有效来源。旧记录没有内容校验证明，文件变化后失效，不能在下一轮从旧表重新带回，交付回执采用相同规则。URL 仅保留 scheme/host/path，不保存 query、fragment、凭据或请求体。保留必要时间、标题、工具/API 标识。原生大网页仍按原阈值落盘；小响应不强制保存。文件已落盘而注释失败时提示，不重新抓取。超过 50 MiB 的文件不创建未经完整内容指纹验证的来源注释。
 
@@ -71,3 +73,5 @@ Markdown 卡片提供主题化预览，详情见 [WebUI 文档预览](web-ui.md#
 long_task 内部 group/sub-agent/审计不即时交付；最终摘要关闭工具。正常编排完成后，在唯一正式 agent_end 前核对与交付。审计未通过或跳过时说明真实验证状态；取消、澄清、异常或摘要失败不新增自动交付。摘要成功后 checkpoint 保存 completed 状态、运行身份和明确决策，原生收尾完成后清理；恢复 completed checkpoint 不再调用模型，仅复用明确清单并跳过已有真实回执。没有明确选择时不重发历史成果。
 
 恢复执行同样由最外层收尾清理 checkpoint；交付钩子失败时保留 completed 恢复点。历史 deliverables/raw_data 或空清单在恢复时转换为 none，本地运行状态和发给 Gateway 的 turn_end 使用同一恢复决策；当前运行的锁定策略仍优先。
+
+哈希文件名统一使用共享 `shortHashFileStem`：完整 SHA-256 的前 20 个小写十六进制字符。来源注释对 `[相对路径, 完整内容 SHA-256]` 编码后取哈希，正文仍保留完整路径和内容哈希；命名冲突拒绝覆盖。读取兼容旧 `<pathHash>.<contentSha256>.json`，不批量改写历史引用。

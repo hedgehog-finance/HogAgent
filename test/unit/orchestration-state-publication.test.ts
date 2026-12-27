@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { InvalidOrchestrationStateError, persistOrchestrationState, readOrchestrationState } from '../../src/long-task-orchestrator.ts';
+import { InvalidOrchestrationStateError, persistClarificationState, persistOrchestrationState, readOrchestrationState } from '../../src/long-task-orchestrator.ts';
 
 vi.mock('node:fs', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs')>();
@@ -44,6 +44,16 @@ function persistedState() {
     createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
   };
 }
+
+it('does not acknowledge a clarification boundary if its durable checkpoint cannot be published', () => {
+  const initial = persistedState() as Parameters<typeof persistOrchestrationState>[1];
+  persistOrchestrationState(root, initial);
+  vi.mocked(renameSync).mockImplementationOnce(() => { throw new Error('Simulated publish failure'); });
+  const deps = { sessionTaskDir: root, auditConfig: { maxIterations: 2 } } as Parameters<typeof persistClarificationState>[1];
+  expect(() => persistClarificationState(initial.classification, deps, 'answer')).toThrow('Unable to save clarification checkpoint');
+  expect(readOrchestrationState(root)?.status).toBe('executing');
+  expect(readdirSync(root)).toEqual(['orchestration-state.json']);
+});
 
 it('normalizes legacy checkpoints that predate cursor, retry, and tracker fields', () => {
   const legacy: Record<string, unknown> = persistedState();

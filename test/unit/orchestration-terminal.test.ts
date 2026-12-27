@@ -10,7 +10,7 @@ vi.mock("../../src/extensions/index.ts", () => ({
 
 import { notifyBeforeAgentEnd } from "../../src/extensions/index.ts";
 import { runOrchestrationTurn, hasIncompleteOrchestration, hasArchivedOrchestrationState, tryRestoreArchivedOrchestration, clearPendingOrchestration, readOrchestrationState, resumeInterruptedOrchestration } from "../../src/long-task-orchestrator.ts";
-import { isInternalMode, resetAllModuleState, setInternalMode } from "../../src/agent-state.ts";
+import { isInternalMode, resetAllModuleState, setAbortRequested, setInternalMode } from "../../src/agent-state.ts";
 import { ContextCompactionError } from "../../src/compaction-manager.ts";
 import { AuditModelUnavailableError, OrchestrationAbortedError } from "../../src/utils/llm-error.ts";
 import * as config from "../../src/config.ts";
@@ -75,9 +75,9 @@ describe("Long Task terminal boundary", () => {
     expect(tryRestoreArchivedOrchestration("[Continue Task]", dir)).toBe(true);
   });
 
-  it("finalizes delivery between orchestration exit and agent end on success", async () => {
+  it("finalizes delivery before publishing orchestration and run completion", async () => {
     vi.mocked(notifyBeforeAgentEnd).mockImplementationOnce(async () => {
-      expect(events.map(event => event.type)).toEqual(["internal_mode", "orchestration_completed"]);
+      expect(events.map(event => event.type)).toEqual(["internal_mode"]);
       return true;
     });
     await runOrchestrationTurn(deps(), async () => {});
@@ -92,10 +92,17 @@ describe("Long Task terminal boundary", () => {
     expect(hasArchivedOrchestrationState(dir)).toBe(false);
   });
 
+  it("preserves recovery and cancels when abort arrives during delivery", async () => {
+    vi.mocked(notifyBeforeAgentEnd).mockImplementationOnce(async () => { setAbortRequested(true); return true; });
+    await expect(runOrchestrationTurn(deps(), async () => {})).rejects.toBeInstanceOf(OrchestrationAbortedError);
+    expect(readOrchestrationState(dir)).not.toBeNull();
+    expect(events.map(event => event.type)).toEqual(["internal_mode"]);
+  });
+
   it("converts a delivery finalization exception into the turn's single failure terminal", async () => {
     vi.mocked(notifyBeforeAgentEnd).mockRejectedValueOnce(new Error("delivery failed"));
     await expect(runOrchestrationTurn(deps(), async () => {})).resolves.toBeUndefined();
-    expect(events.map(event => event.type)).toEqual(["internal_mode", "orchestration_completed", "error", "agent_end"]);
+    expect(events.map(event => event.type)).toEqual(["internal_mode", "error", "orchestration_completed", "agent_end"]);
     expect(events.at(-1)).toMatchObject({ reason: "error", error: "delivery failed" });
   });
 
@@ -127,6 +134,7 @@ describe("Long Task terminal boundary", () => {
 
     expect(events.find(event => event.type === "turn_end")).toMatchObject({
       content: "saved final response",
+      artifact_control_stripped: true,
       delivery_decision: { schema_version: "1.0", type: "delivery_decision", mode: "none" },
     });
     expect(events.filter(event => event.type === "orchestration_completed")).toHaveLength(1);

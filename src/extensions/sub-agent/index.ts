@@ -1,3 +1,5 @@
+import { DEFAULT_SUBAGENT_TURNS } from "../../config.ts";
+import { addTokenUsage } from "../../utils/token-usage.ts";
 import { projectDeliverablesDirectory } from "../../gateway-project.ts";
 /**
  * Sub-Agent Extension
@@ -29,6 +31,7 @@ import type { AgentHarnessOptions } from "../../vendor/agent/harness/types.ts";
 import type { Model } from "../../vendor/ai/base.ts";
 import { basenamePath, isPathAbsolute, realPath, realPathInside, relativePathIfInside } from "../../utils/path-safety.ts";
 import { registerLlmMetadataHook } from "../../llm-metadata-hook.ts";
+import { registerAutomationToolGuard } from '../../automation/tool-guard.ts';
 import { isBenignCompletionError } from "../../utils/llm-error.ts";
 import { resolveLlmApiKey } from "../../llm-auth.ts";
 import { parseSubAgentResult, type SubAgentTextResult } from "../../protocol/agent-result-schema.ts";
@@ -36,7 +39,6 @@ import type { DeepReadonly, RuntimeContextSnapshot } from "../../runtime-context
 
 const log = createLogger("sub-agent");
 
-const DEFAULT_MAX_TURNS = 50;
 const DEFAULT_TIMEOUT_SECONDS = 900;
 
 interface SubAgentUsage {
@@ -49,7 +51,7 @@ interface SubAgentUsage {
 
 interface SubAgentResult {
   id: string;
-  status: "completed" | "timeout" | "error" | "max_turns_reached";
+  status: "completed" | "timeout" | "cancelled" | "error" | "max_turns_reached";
   summary: string;
   content: string;
   turns_used: number;
@@ -59,6 +61,10 @@ interface SubAgentResult {
   error?: string;
 }
 
+function cancellationStatus(signal: AbortSignal): "timeout" | "cancelled" {
+  return signal.reason instanceof DOMException && signal.reason.name === "TimeoutError" ? "timeout" : "cancelled";
+}
+
 export class SubAgentExtension implements IExtension {
   name = "sub-agent";
   version = "1.0.0";
@@ -66,7 +72,7 @@ export class SubAgentExtension implements IExtension {
   private context: HogAgentContext | null = null;
   private activeSubAgents = new Map<string, AbortController>();
   private subAgentCounter = 0;
-  private maxTurns = DEFAULT_MAX_TURNS;
+  private maxTurns = DEFAULT_SUBAGENT_TURNS;
   private timeoutSeconds = DEFAULT_TIMEOUT_SECONDS;
 
   async initialize(context: HogAgentContext, _config?: unknown): Promise<void> {
@@ -224,7 +230,7 @@ export class SubAgentExtension implements IExtension {
 
     // Set timeout
     const timeoutId = setTimeout(() => {
-      controller.abort();
+      controller.abort(new DOMException("Sub-agent execution timed out", "TimeoutError"));
     }, timeoutSeconds * 1000);
 
     // Capture the parent session identity at spawn time so late completions
@@ -281,13 +287,13 @@ export class SubAgentExtension implements IExtension {
       if (controller.signal.aborted) {
         result = {
           id: subAgentId,
-          status: "timeout",
-          summary: `Sub-agent timed out after ${timeoutSeconds} seconds`,
+          status: cancellationStatus(controller.signal),
+          summary: cancellationStatus(controller.signal) === "timeout" ? `Sub-agent timed out after ${timeoutSeconds} seconds` : "Sub-agent cancelled",
           content: "",
           turns_used: 0,
           outputs: [],
           output_files: [],
-          error: "Execution timed out",
+          error: cancellationStatus(controller.signal) === "timeout" ? "Execution timed out" : "Execution cancelled",
         };
       } else {
         const errorMessage = err instanceof Error ? err.message : String(err);
@@ -477,6 +483,11 @@ export class SubAgentExtension implements IExtension {
     // Sub-agent inherits parent tracking context for LLM metadata injection
     const parentTracking = { ...this.context.getLlmTracking() };
     registerLlmMetadataHook(subHarness, parentTracking);
+    subHarness.on("before_provider_request", () => {
+      signal.throwIfAborted();
+      return undefined;
+    });
+    registerAutomationToolGuard(subHarness);
 
     // Track turns and log activities via subscription
     const subToolCallNames = new Map<string, string>();
@@ -505,7 +516,7 @@ export class SubAgentExtension implements IExtension {
           && event.message.content.some(block => block.type === "toolCall")) {
           turnLimitReached = true;
           log.warn("Sub-agent turn limit reached, aborting", { id, turnsUsed, maxTurns });
-          subHarness.abort();
+          void subHarness.abort().catch(error => log.warn("Sub-agent turn-limit abort failed", { id, error: String(error) }));
         }
       }
       if (event.type === "message_update") {
@@ -518,11 +529,7 @@ export class SubAgentExtension implements IExtension {
         // Accumulate per-call token usage for the parent's token stats panel
         const u = (event.message as unknown as { usage?: SubAgentUsage }).usage;
         if (u) {
-          subUsage.input += u.input || 0;
-          subUsage.output += u.output || 0;
-          subUsage.cacheRead += u.cacheRead || 0;
-          subUsage.cacheWrite += u.cacheWrite || 0;
-          subUsage.totalTokens += u.totalTokens || 0;
+          addTokenUsage(subUsage, u);
         }
         // Update activity log with LLM response text
         if (subLlmResponseBuffer) {
@@ -568,7 +575,7 @@ export class SubAgentExtension implements IExtension {
         turnLimitReached = true;
         throw new Error("Sub-agent turn limit reached");
       }
-      const onAbort = () => subHarness.abort();
+      const onAbort = () => { void subHarness.abort().catch(error => log.warn("Sub-agent cancellation hook failed", { id, error: String(error) })); };
       signal.addEventListener("abort", onAbort, { once: true });
       try {
         const response = await subHarness.prompt(text);
@@ -630,8 +637,8 @@ export class SubAgentExtension implements IExtension {
         usage: subUsage,
       };
     } catch (err) {
-      const status = signal.aborted ? "timeout" : turnLimitReached ? "max_turns_reached" : "error";
-      const errorMessage = signal.aborted ? "Execution aborted"
+      const status = signal.aborted ? cancellationStatus(signal) : turnLimitReached ? "max_turns_reached" : "error";
+      const errorMessage = signal.aborted ? (status === "timeout" ? "Execution timed out" : "Execution cancelled")
         : err instanceof Error ? err.message : String(err);
       return {
         id, status,

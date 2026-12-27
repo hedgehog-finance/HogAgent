@@ -18,6 +18,34 @@ function createRuntimeContext(workspaceDir: string, sessionId: string, sessionTa
 }
 
 describe("RPC module", () => {
+  it("reads authoritative state while a prompt waits for human confirmation", async () => {
+    let release!: () => void;
+    let finished = false;
+    const entered = vi.fn();
+    const snapshot = vi.fn(async () => {});
+    registerHandler('prompt', async () => { entered(); await new Promise<void>(resolve => { release = resolve; }); finished = true; });
+    registerHandler('get_state', snapshot);
+    try {
+      enqueueCommand({ type: 'prompt', text: 'waiting for approval' });
+      await vi.waitFor(() => expect(entered).toHaveBeenCalledOnce());
+      enqueueCommand({ type: 'get_state' });
+      await vi.waitFor(() => expect(snapshot).toHaveBeenCalledOnce());
+      expect(finished).toBe(false);
+    } finally { release?.(); unregisterHandler('prompt'); unregisterHandler('get_state'); }
+  });
+  it.each(['respond_interaction', 'automation_admitted'])("delivers %s while the current prompt is waiting for it", async type => {
+    let release!: () => void;
+    const entered = vi.fn();
+    const response = vi.fn(async () => { release(); });
+    registerHandler('prompt', async () => { entered(); await new Promise<void>(resolve => { release = resolve; }); });
+    registerHandler(type, response);
+    try {
+      enqueueCommand({ type: 'prompt', text: 'blocked tool' });
+      await vi.waitFor(() => expect(entered).toHaveBeenCalledOnce());
+      enqueueCommand({ type });
+      await vi.waitFor(() => expect(response).toHaveBeenCalledOnce());
+    } finally { release?.(); unregisterHandler('prompt'); unregisterHandler(type); }
+  });
   it("correlates immediate steering rejections without ending the active prompt", async () => {
     const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
     setCurrentSessionId("active-session");
@@ -132,6 +160,7 @@ describe("RPC module", () => {
         const observedLevels: string[] = [];
         const harness = {
           thinkingLevel: "medium",
+          getTools: () => [],
           setActiveTools: vi.fn().mockResolvedValue(undefined),
           setResources: vi.fn().mockResolvedValue(undefined),
           getModel: vi.fn(() => ({ id: "mock", provider: "mock", compat: false, contextWindow: 200_000 })),
@@ -200,6 +229,7 @@ describe("RPC module", () => {
     mkdirSync(taskDir, { recursive: true });
     let resolveBranch!: (entries: unknown[]) => void;
     const harness = {
+      getTools: () => [],
       setActiveTools: vi.fn().mockResolvedValue(undefined),
       setResources: vi.fn().mockResolvedValue(undefined),
       getModel: vi.fn(() => ({ id: "mock", provider: "mock", compat: false, contextWindow: 200_000 })),
@@ -270,6 +300,7 @@ describe("RPC module", () => {
     const runtimeContext = createRuntimeContext(workspaceDir, "session-a", sessionTaskDir);
     const observedPromptRunIds: string[] = [];
     const harness = {
+      getTools: () => [],
       setActiveTools: vi.fn().mockResolvedValue(undefined),
       setResources: vi.fn().mockResolvedValue(undefined),
       getModel: vi.fn(() => ({ id: "mock", provider: "mock", compat: false, contextWindow: 200_000 })),
@@ -362,6 +393,7 @@ describe("RPC module", () => {
     mkdirSync(projectDir, { recursive: true });
     const runtimeContext = createRuntimeContext(workspaceDir, "session-a", sessionTaskDir);
     const harness = {
+      getTools: () => [],
       setActiveTools: vi.fn().mockResolvedValue(undefined),
       setResources: vi.fn().mockResolvedValue(undefined),
       getModel: vi.fn(() => ({ id: "mock", provider: "mock", compat: false, contextWindow: 200_000 })),
@@ -1194,6 +1226,7 @@ describe("RPC module", () => {
         onNewSession: vi.fn(),
         onResumeSession: vi.fn(),
         onListSessions: vi.fn(),
+        onSessionGroup: vi.fn(),
         onSwitchSession: vi.fn(),
         onGetState: vi.fn(),
         onSetModel: vi.fn(),
@@ -1231,6 +1264,7 @@ describe("RPC module", () => {
         onNewSession: vi.fn(),
         onResumeSession: vi.fn(),
         onListSessions: vi.fn(),
+        onSessionGroup: vi.fn(),
         onSwitchSession: vi.fn(),
         onGetState: vi.fn(),
         onSetModel: vi.fn(),

@@ -33,9 +33,9 @@ const { values } = parseArgs({
 
 // Prompts to send at each level
 const LEVEL_PROMPTS: Record<string, string> = {
-  off: "请用一句话解释什么是股票PE估值。",
-  medium: "请分析为什么PE估值在不同行业间差异较大，给出2-3个原因。",
-  high: "请从多个维度深入分析PE估值的局限性，并建议替代估值方法。",
+  off: "请用一句话解释什么是缓存。",
+  medium: "缓存为什么能加快网页加载？请给出两三个原因。",
+  high: "请比较三种缓存失效策略，分析它们在数据一致性和性能上的取舍。",
 };
 
 // ─── Level demo function ─────────────────────────────────────────────────────

@@ -1,5 +1,7 @@
 # HogAgent Architecture Overview
 
+The [2026-11-03 Harness/session audit](harness-session-audit-2026-11-03.md) describes current cancellation, mode, event and accounting boundaries. Tool-registry transactions serialize asynchronous updates, rollback, mode tool scopes and session publication. Registry snapshots expose committed definitions only while session writes are pending. Extension writes resolve the live Harness when dequeued; prepared targets reconcile the committed registry before publication. Abort waits and replacement hooks stay outside this queue to avoid re-entrant deadlocks. Awaited callbacks inherit a transaction scope: attempts to re-enter its queue reject immediately, so rollback and later independent operations can complete. Descendants of a finished transaction may enqueue normally. Context-capacity memoization includes the pending prompt's estimated size, so a larger new prompt cannot reuse a smaller prompt's capacity result. These changes live outside the vendored Harness.
+
 > 2026-09-07 布局更新：当前目录、提示词、凭据与恢复规则以 [统一工作空间](unified-workspace.md) 为准；下文旧路径及历史审计结论仅用于兼容/迁移背景，不再作为执行配置。
 
 ## Introduction
@@ -8,7 +10,8 @@ HogAgent is a **unified AI agent engine** that internalizes [Pi Agent Harness](h
 
 `AgentToolRegistry` owns transactional tool registration/removal and rollback. `context.registerTool(toolOrArray, registration)` and `context.unregisterTool(name, ...additionalNames)` publish one Harness update for a related group; on failure the shared transaction restores the registry's ordered definitions/metadata and the Harness's previous active subset. Compression attaches its hook only after both retrieval tools register successfully, and detaches it/clears the cache only after both tools are removed. Single-tool consumers use the same path. Native RPC attaches a command request ID through its existing async event scope. Gateway waits for a matching reload completion/error and propagates failure through the existing Pool reload path, including processes already starting. Persisted system controls use one snapshot formatter; actual model tools remain authoritative for live capability.
 
-**Version:** package.json 3.0.0 / CLI 4.0.0  
+**Version:** [package.json](../package.json) supplies the CLI and Web UI version.
+
 **Runtime:** Node.js ≥ 22.19.0  
 **Language:** TypeScript (ESM)
 
@@ -66,7 +69,7 @@ HogAgent is a **unified AI agent engine** that internalizes [Pi Agent Harness](h
 │  │  │(tool_result hook) │  │(independent       │  │manager      │  │    │
 │  │  │                   │  │ AgentHarness)     │  │(auto-deliver)│  │    │
 │  │  └───────────────────┘  └───────────────────┘  └─────────────┘  │    │
-│  │  + artifact-manifest + memory + independent external-mcp       │    │
+│  │  + artifact-manifest + independent external-mcp                │    │
 │  │  + External extensions (discovered)                             │    │
 │  └─────────────────────────────────────────────────────────────────┘    │
 │                                                                         │
@@ -80,8 +83,8 @@ HogAgent is a **unified AI agent engine** that internalizes [Pi Agent Harness](h
 │  │  └──────────┘  └──────────┘  └──────────┘                      │    │
 │  │  ┌──────────────────────────────────────────────────────────┐   │    │
 │  │  │ Extension: get_tool_details │ query_tool_result │         │   │    │
-│  │  │ spawn_sub_agent │ deliver_files │ memory_save │          │   │    │
-│  │  │ memory_search │ external MCP meta/direct tools             │   │    │
+│  │  │ spawn_sub_agent │ deliver_files │             │          │   │    │
+│  │  │               │ external MCP meta/direct tools             │   │    │
 │  │  └──────────────────────────────────────────────────────────┘   │    │
 │  └─────────────────────────────────────────────────────────────────┘    │
 │                                                                         │
@@ -129,9 +132,8 @@ HogAgent is a **unified AI agent engine** that internalizes [Pi Agent Harness](h
 |-----------|---------------|---------|
 | `content-compressor` | `harness.on("tool_result", ...)` | Opt-in, default off; compress large tool results — markdown TOC / JSON structural sample / text preview (skips retrieval tools, raw reads, chunked reads) |
 | `sub-agent` | Creates independent `AgentHarness` | Isolated sub-task execution (shared session dir) |
-| `artifact-manifest` | First ordered, awaited `beforeAgentEnd` artifact hook | Standalone hidden Session/Project reconciliation; long_task suppresses the nested final-summary `agent_end` and finalizes once after orchestration completion. Gateway-owned ordinary and formally bound project runs skip native reconciliation; ordinary Session role overrides and content-bound origin notes remain available to the Gateway writer |
+| `artifact-manifest` | First ordered, awaited `beforeAgentEnd` artifact hook | Standalone hidden Session/Project reconciliation; long_task suppresses the nested final-summary `agent_end` and finalizes once after task execution and before publishing the outer completion events. Gateway-owned ordinary and formally bound project runs skip native reconciliation; ordinary Session role overrides and content-bound origin notes remain available to the Gateway writer |
 | `delivery-manager` | Keeps `deliver_files` compatibility; standalone runs resolve `delivery_decision` against the reconciled Manifest | Real-file delivery with existing `delivery` events; Gateway-owned runs are finalized by Gateway |
-| `memory` | Registers Gateway KB MCP-backed memory tools | Cross-session persistent memory |
 | `external-mcp` | Registers top-level-only meta/direct tools over `AgentToolRegistry` only when an external service is enabled | Independent external MCP Tool/Resource/Prompt/Task access |
 
 ### Tool Layer
@@ -140,7 +142,7 @@ HogAgent is a **unified AI agent engine** that internalizes [Pi Agent Harness](h
 |----------|-------|--------|
 | Pi Built-in | `read`, `write`, `edit`, `grep`, `find`, `ls`; conditional `bash` | `src/tools/builtin-tools.ts`, `bash-sandbox.ts` |
 | Custom | `math_calc`, `web_search`, `web_fetch` | `src/tools/math-calc.ts`, `web-search.ts`, `web-fetch.ts` |
-| Extension | `get_tool_details`, `query_tool_result`, `spawn_sub_agent`, `deliver_files`, `memory_save`, `memory_search`; external MCP meta/direct tools only when configured | Registered at runtime; artifact-manifest registers no user tool |
+| Extension | `get_tool_details`, `query_tool_result`, `spawn_sub_agent`, `deliver_files`; external MCP meta/direct tools only when configured | Registered at runtime; artifact-manifest registers no user tool |
 
 ---
 
@@ -148,7 +150,7 @@ HogAgent is a **unified AI agent engine** that internalizes [Pi Agent Harness](h
 
 ### Prompt Processing Flow
 
-Run outcomes are declared at lifecycle boundaries, not inferred from individual tool failures or error notifications. The Harness bridge derives `turn_end`/`agent_end.reason` from the final assistant outcome, preserves benign provider-tail-error normalization, and reports the turn limit as `max_turn_requests`. Prompt admission/execution exceptions and RPC conversation-handler exceptions emit `agent_end(reason=error, error=...)`; orchestration failure does likewise and cancellation uses `cancelled`. A delivery finalization exception is left to the owning prompt instead of emitting premature success. Internal/deferred orchestration events do not settle the outer run. See [RPC terminal contract](./orchestrator-integration.md#agent_end).
+Run outcomes are declared at lifecycle boundaries, not inferred from individual tool failures or error notifications. The Harness bridge derives `turn_end`/`agent_end.reason` from the final assistant outcome, preserves benign provider-tail-error normalization, and reports the turn limit as `max_turn_requests`. Prompt admission/execution exceptions and RPC conversation-handler exceptions emit `agent_end(reason=error, error=...)`; orchestration failure does likewise and cancellation uses `cancelled`. The native Harness bridge reports delivery-hook false/exception as its single error terminal; Long Task finalization is owned by its orchestration boundary. Cancellation during asynchronous finalization wins over completion; Long Task delays `orchestration_completed` until delivery settles so cancellation transfers both terminal events to the owning Prompt without a duplicate interval close. A final tool-free reply on the last allowed turn is accepted; the cap stops unfinished tool loops. Internal/deferred orchestration events do not settle the outer run. See [RPC terminal contract](./orchestrator-integration.md#agent_end).
 
 The outer Long Task error/interruption boundary emits `orchestration_completed` before its terminal `agent_end`, including errors before the orchestration wrapper and shutdown interruption. If a recovery checkpoint disappears after the availability check, recovery fails explicitly. Abort cleanup uses `Promise.allSettled` for Harness and extensions so an early rejection cannot release the runtime while the other branch is still unwinding. Regression coverage: `test/unit/prompt-terminal-boundary.test.ts`.
 
@@ -205,6 +207,8 @@ harness.subscribe((event: AgentHarnessEvent) => {
 ---
 
 ## Session Management
+
+[Session groups](web-ui.md#session-management) use a separate `.session-groups.json` in the user’s sessions directory. Writers serialize changes with a short-lived exclusive lock and publish them by renaming a temporary file in the same directory. An empty membership value records explicit removal. The optional Gateway assignment runs outside the conversation lifecycle. Missing or unreadable metadata leaves the session history available.
 
 - **Persistent storage:** JSONL files at `~/.hogagent/sessions/<user-namespace>/<session-id>.jsonl` (native history is independent of workspace/tasks)
 - **Recovery boundary:** New storage is created only for absent or empty files. Missing-header repair is staged in a unique sibling file, validated with Pi's existing parser, and atomically renamed only after validation. Invalid existing entries fail recovery without replacing the original history.
@@ -269,7 +273,7 @@ The parser joins text blocks without inserting characters, scans balanced arrays
 
 **harnessRef + sessionRef Pattern**: The main Harness is wrapped in a mutable `{ current: AgentHarness }` reference, and the Session in a `{ current: Session }` reference. Both refs are created **before** `HogAgentContext`, and the context holds the ref (not a captured instance) — so `context.getHarness()` / tool registration always target the current Harness. On `new_session`/`resume_session`, both are replaced and `notifyHarnessReplaced()` invokes each loaded extension's `onHarnessReplaced` hook (e.g. content-compressor re-attaches its `tool_result` hook only while still enabled). The `currentMode` is tracked via a getter/setter object shared between `createHogAgent` and `createRpcHandlerContext`.
 
-**Writable session replacement transaction**: `new_session` and non-fast-path `resume_session` use a local prepare/commit boundary. Preparation opens or repairs target storage, constructs the target `Session` and `AgentHarness`, creates its activity logger, and attaches event/LLM hooks while the old session tuple remains active. A preparation failure leaves the old logger, subscriptions, Harness, config, and runtime context untouched. Commit temporarily rejects immediate `abort`/`steer`/`follow_up`, retires the old Harness, then publishes runtime context, config, refs, tracking identity, and mode as one synchronous tuple before notifying extensions. This is an in-process state transaction, not a filesystem rollback protocol: preparation may create a new session file or repair target JSONL before commit.
+**Writable session replacement transaction**: `new_session` and non-fast-path `resume_session` use a local prepare/commit boundary. Preparation opens or repairs target storage, constructs the target `Session` and `AgentHarness`, creates its activity logger, and attaches event/LLM hooks while the old session tuple remains active. A preparation failure leaves the old logger, subscriptions, Harness, config, and runtime context untouched. Commit temporarily rejects immediate `abort`/`steer`/`follow_up`, waits for any prior immediate abort and all its extension callbacks to settle, aborts the old Harness outside the tool-write queue, reconciles target tools with the committed registry inside that queue, retires the old logger/subscription, then publishes runtime context, config, refs, tracking identity, and mode as one synchronous tuple before releasing the queue and notifying extensions. Failed target reconciliation disposes target hooks/logger without publishing its state; the old session remains selected. Fast-path resume and writable history switches use the same cancellation barrier and serialize their state publication with tool writes. Read-only history remains independent. Cancellation hooks are invoked inside individual async error boundaries so a synchronous throw cannot skip later hooks or release the session while earlier callbacks are pending. Terminal-event emission failure still releases the cancellation barrier in `finally`. This is an in-process state transaction, not a filesystem rollback protocol: preparation may create a new session file or repair target JSONL before commit.
 
 **Fallback**: When the audit model is not configured or explicitly closed, `long_task` degrades to `standard`. An unusable audit key during intent classification also degrades the turn. Mid-orchestration audit unavailability instead returns `skipped: true, passed: false`; `score: 0` is a schema placeholder, not a verdict. Execution may continue without redo, but progress and final-summary prompts explicitly report unverified results, never a passing audit or a verified score.
 
@@ -325,7 +329,7 @@ Final audit and final summary receive a bounded per-group evidence summary, incl
 2. Load <workspace>/.hogagent/skills/*      → Workspace Skills (override project by name)
 ```
 
-Skills provide contextual knowledge (SKILL.md) that gets injected into the LLM system prompt.
+The model-visible Skill catalog contains metadata and paths; full `SKILL.md` instructions are read on demand. A Skill does not register an additional function schema. See the [current capability inventory](capability-inventory.md) for actual bundled Skills, extension prerequisites and per-invocation tool scopes.
 
 ### Skill Filtering by Mode
 
@@ -352,7 +356,7 @@ providers:
 | 3 | `self_evolution` | hardcoded, never changes |
 | 4 | `available_skills` | stable within same mode |
 | 5 | `data_access_strategies` | semi-stable, depends on tool set |
-| 6 | `memory_guidance` | semi-stable, present when the Memory Extension is active or the `hog-memory` skill is available |
+| 6 | `memory_guidance` | semi-stable, present when hog-gateway-tools and its read/bash tools are available |
 | 7 | `theme` | stable per user |
 | 8 | `conversation_mode` | may change during session |
 | 9 | context info (date + paths) | most volatile |
@@ -371,16 +375,14 @@ snapshot reader still permits an absent standalone AGENTS file. Rule edits apply
 sub-agents, compaction and long-task Harness reconstruction inherit its snapshot.
 
 `SYSTEM.md` describes capability-conditional behavior rather than assuming every
-extension is active. Durable memory requires an enabled memory capability plus
+extension is active. Durable memory requires an available Gateway Skill or external MCP service plus
 user or workspace authorization, and sub-agent delegation is optional: the main
 agent remains responsible for completing and accepting the result. Ambiguous
 input is handled through bounded assumptions and runtime interaction policy; the
-base prompt does not independently require a clarification turn. Its financial
-services policy focuses specific-stock analysis on logic and reasoning without
-aiming to recommend stocks or buy/sell points. Quantitative strategies must
-include code or an explanation of the approach, keep parameters transparent and
-adjustable to users, never operate as a black box, and be used only for simulation
-testing for research purposes.
+base prompt does not independently require a clarification turn. The native and standalone
+layers define a general-purpose agent. Hosts supply domain rules and workspace
+Skills. For example, Gateway supplies financial research requirements through
+its shared workspace rules and its HogAgent supplement.
 
 SYSTEM retains minimal native requirements. Gateway default/AGENTS.md owns common
 business, delivery and sub-agent rules for all Agents. Runtime templates own each
@@ -398,29 +400,12 @@ outputs, including their companions. Audit success never changes Manifest roles.
 Focused verification is allowed after edits; token discipline forbids redundant
 full reads, not correctness checks. The related Gateway prompt-layering design is maintained in the Gateway project.
 
-`memory_guidance` detects its two capability sources with explicit priority. The Memory
-Extension is considered active only when both `memory_save` and `memory_search`
-are registered (which requires the extension to be enabled and its Gateway MCP
-URL configured). The `hog-memory` source is detected by exact skill name. When
-both exist, only `memory_extension` is emitted and `hog-memory` is also removed
-from the model-visible `available_skills` catalog. The `hog_memory_skill`
-fallback is emitted only when the extension is unavailable. Its model-visible
-skill path is derived from the active workspace as
-`<workspaceDir>/.hogagent/skills/hog-memory/SKILL.md`; the prompt refers to the skill's
-`save` and `search` operations without embedding CLI implementation details.
-
-Tool name/description/parameters are **not** duplicated in the system prompt — they
-are sent to the provider as native tool definitions. Sub-agents share the same
-`buildSystemPrompt`; the assigned task is delivered as a user message via
-`prompt()`, not embedded in the system prefix, keeping the prefix stable across
-spawns.
-
----
+`memory_guidance` uses only hog-gateway-tools, with explicit single-memory authorization, relevant retrieval, a 1800-token content limit and revision checks. Quick omits it; Gateway owns automatic business and opted-in Chat capture. The retired memory extension and Skill fallback are not registered.
 
 ## Design Principles
 
 1. **Source Internalization** — Pi source code is vendored into `src/vendor/`, zero external AI framework dependencies.
-2. **Focused Extensions** — Six bundled extensions cover opt-in compression, sub-agents, real-file delivery, the internal Artifact Manifest protocol, memory, and independent external MCP access. Complexity remains isolated behind extension boundaries.
+2. **Focused Extensions** — Five bundled extensions cover opt-in compression, sub-agents, real-file delivery, the internal Artifact Manifest protocol, and independent external MCP access. Complexity remains isolated behind extension boundaries.
 3. **Pi-Native First** — Leverage Pi's hook system, Session persistence, and Compaction instead of reimplementing.
 4. **Orchestrator-Driven** — HogAgent is a passive subprocess. The orchestrator decides what to prompt and configure.
 5. **Convention over Configuration** — Skills = directory with `SKILL.md`. Extensions = `IExtension` from `index.js`.
@@ -510,12 +495,13 @@ hogagent/
 │   ├── harness-events.ts        # Harness event wiring
 │   ├── llm-chat.ts              # Direct LLM call (no tools/skills, streaming)
 │   ├── session-storage.ts       # Session file persistence
+│   ├── session-groups.ts        # Per-user sidebar groups and Gateway assignment
 │   ├── user-workspace.ts        # Per-user workspace directory management
 │   ├── handlers/                # RPC handler groups
 │   │   ├── index.ts             # Handler context factory
 │   │   ├── types.ts             # Handler deps & mutable state types
 │   │   ├── prompt-handlers.ts   # prompt / steer / follow_up / abort
-│   │   ├── session-handlers.ts  # new_session / list_sessions / switch_session / resume_session
+│   │   ├── session-handlers.ts  # new_session / list_sessions / session_group / switch_session / resume_session
 │   │   ├── model-handlers.ts    # set_model / set_thinking_level / set_llm_provider / refresh_models / save_settings
 │   │   ├── skill-handlers.ts    # install_skill / configure_skill / reload_config / llm_chat / reset_search_cache
 │   │   └── mcp-handlers.ts      # HogAgent-owned external MCP settings/probe RPC
@@ -529,7 +515,6 @@ hogagent/
 │   │   ├── sub-agent/           # Sub-agent extension
 │   │   ├── delivery-manager/    # File delivery extension
 │   │   ├── artifact-manifest/   # Internal artifact protocol extension
-│   │   ├── memory/              # Memory extension (Gateway MCP)
 │   │   └── external-mcp/        # Independent external MCP extension
 │   ├── mcp/                     # Config, SDK lifecycle, catalog, Tasks and operation store
 │   ├── tool-registry.ts         # Tool ownership and top-level/Sub-Agent visibility
@@ -544,9 +529,9 @@ hogagent/
 │   │   ├── web-search.ts        # Web search tool (multi-provider)
 │   │   └── web-fetch.ts         # Web fetch tool (readability+markdown)
 │   ├── web/                     # JWT-authenticated Web UI (auth.ts + server.ts + public assets)
-│   ├── skills/                  # Built-in Skills
 │   └── utils/                   # Utility functions (logger/types/activity-logger/token-estimation/path-safety/git-binary)
-├── test/                        # Tests (24 test files)
+├── skills/                      # 5 bundled Skill instruction packages and scripts
+├── test/                        # Unit, integration, browser and smoke tests
 ├── examples/                    # Example code
 ├── docs/                        # Detailed documentation
 ├── SYSTEM.md                    # System prompt
@@ -679,3 +664,5 @@ Gateway-owned artifact runs skip native Manifest reconciliation. Ordinary Sessio
 The handler's OrchestrationContext aliases LongTaskDeps instead of duplicating it. The captured manifestOwner accompanies projectDir and artifactRunPolicy through long-task execution, resume, audit and final-summary file classification, so an old native overrides registry cannot change a Gateway project's declared roles.
 
 Artifact delivery now uses the local FileDelivery module behind the retained extension. Admission baselines, persistent receipts, completion recovery and download semantics are specified in [Artifact Manifest](artifact-manifest.md).
+
+Long-term memory no longer uses a bundled extension or legacy memory URL/toggle configuration. Gateway owns the unified hog-gateway-tools/General MCP route and durable automatic capture; see [memory contract](skills.md#unified-long-term-memory-skill).

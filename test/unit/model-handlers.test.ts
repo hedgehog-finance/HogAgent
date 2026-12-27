@@ -1,3 +1,4 @@
+import { getSystemConfigSnapshot } from "../../src/config.ts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -55,6 +56,17 @@ describe("model handler compatibility", () => {
     vi.restoreAllMocks();
   });
 
+  it.each(['memoryEnabled', 'memoryMcpKbUrl', 'memory'])('rejects retired %s before saving any settings', async key => {
+    const { handlers, harness } = createHandlers();
+    const path = join(userDir, 'llm-settings.json');
+    const initial = JSON.stringify({ provider: 'hedgehog', apiKey: 'preserved', modelId: 'old' });
+    writeFileSync(path, initial);
+    await expect(handlers.onSaveSettings({ type: 'save_settings', modelId: 'changed', systemConfig: { [key]: true } })).rejects.toThrow('memory settings are retired');
+    expect(readFileSync(path, 'utf8')).toBe(initial);
+    expect(existsSync(join(userDir, 'hogagent.json'))).toBe(false);
+    expect(harness.setModel).not.toHaveBeenCalled();
+  });
+
   it("keeps set_llm_provider provider/model behavior", async () => {
     const { handlers, harness, config } = createHandlers();
     await handlers.onSetLlmProvider({
@@ -96,7 +108,8 @@ describe("model handler compatibility", () => {
     const { handlers } = createHandlers();
     await handlers.onSaveSettings({ type: "save_settings", systemConfig: { compressThreshold: 6000 } });
     expect(JSON.parse(readFileSync(join(userDir, "hogagent.json"), "utf8")).extensions)
-      .toContainEqual({ name: "content-compressor", enabled: false, config: { textThreshold: 6000 } });
+      .toContainEqual({ name: "content-compressor", config: { textThreshold: 6000 } });
+    expect(getSystemConfigSnapshot()).toMatchObject({ compressorEnabled: false, compressThreshold: 6000 });
   });
 
   it("echoes an inline model-list target using the existing refresh_models command", async () => {
@@ -260,7 +273,7 @@ describe("model handler compatibility", () => {
       audit: { provider: "custom", modelId: "audit-model" },
     });
     expect(config.auditModel?.maxIterations).toBe(2);
-    expect(JSON.parse(readFileSync(join(userDir, "llm-settings.json"), "utf8")).audit.maxIterations).toBe(2);
+    expect(JSON.parse(readFileSync(join(userDir, "llm-settings.json"), "utf8")).audit.maxIterations).toBeUndefined();
   });
 
   it.each(["command", "settings"])("keeps explicit main thinking changes made during Quick via %s", async (source) => {
@@ -270,6 +283,12 @@ describe("model handler compatibility", () => {
     if (source === "command") await handlers.onSetThinkingLevel({ type: "set_thinking_level", level: "high" });
     else await handlers.onSaveSettings({ type: "save_settings", thinkingLevel: "high" });
     expect(state.savedThinkingLevel).toBe("high");
+    if (source === 'settings') {
+      const events = vi.mocked(process.stdout.write).mock.calls.flatMap(([line]) => {
+        try { return [JSON.parse(String(line))]; } catch { return []; }
+      });
+      expect(events).toContainEqual(expect.objectContaining({ type: 'settings_saved', thinkingLevel: 'high' }));
+    }
   });
 
   it("rejects a malformed system config payload", async () => {
@@ -280,10 +299,21 @@ describe("model handler compatibility", () => {
     })).rejects.toThrow("systemConfig must be an object");
   });
 
-  it("preserves in-memory main and audit keys when WebUI omits hidden environment credentials", async () => {
+  it("does not send a hidden key to a different address of the same provider", async () => {
+    const { handlers, config } = createHandlers();
+    await handlers.onSaveSettings({
+      type: "save_settings", provider: "hedgehog", baseUrl: "https://new.test/v1",
+    });
+    expect(config.llmProvider.apiKey).toBe("");
+    expect(process.env.HOGAGENT_LLM_API_KEY).toBe("");
+    expect(JSON.parse(readFileSync(join(userDir, "llm-settings.json"), "utf8")).apiKey).toBe("");
+  });
+
+  it("preserves in-memory main and audit keys when WebUI omits hidden environment credentials at the same address", async () => {
     const { handlers, config } = createHandlers();
     config.llmProvider.provider = "openai";
     config.llmProvider.apiKey = "environment-main-key";
+    config.llmProvider.baseUrl = "https://api.openai.com/v1";
     config.auditModel = {
       provider: "openai",
       apiKey: "environment-audit-key",
@@ -327,6 +357,32 @@ describe("model handler compatibility", () => {
     expect(config.llmProvider.apiKey).toBe("rotated");
     expect(config.auditModel.apiKey).toBe("rotated");
     expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(latest);
+  });
+
+  it("reapplies omitted preference defaults on reload without copying credentials on a preference-only save", async () => {
+    const { handlers, harness, config } = createHandlers();
+    const path = join(userDir, "llm-settings.json");
+    await handlers.onSaveSettings({ type: "save_settings", compaction: { autoCompactThreshold: 0.6 } });
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ compaction: { autoCompactThreshold: 0.6 } });
+    const latest = { provider: "hedgehog", apiKey: "fixture" };
+    writeFileSync(path, JSON.stringify(latest));
+    await handlers.onSaveSettings({ type: "save_settings", reloadPersistedLlm: true, ...latest });
+    expect(harness.setThinkingLevel).toHaveBeenCalledWith("medium");
+    expect(harness.setModel).toHaveBeenCalledWith(expect.objectContaining({ id: "qwen3.8-flash" }));
+    expect(config.compaction.autoCompactThreshold).toBe(0.75);
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(latest);
+  });
+
+  it("uses the managed URL for a key test and the same advertised fallback as a fresh launch", async () => {
+    const { handlers, harness } = createHandlers();
+    const latest = { provider: "hedgehog", apiKey: "fixture", baseUrl: "https://fixture.test/v1" };
+    writeFileSync(join(userDir, "llm-settings.json"), JSON.stringify(latest));
+    const fetch = vi.mocked(globalThis.fetch).mockImplementation(async () => Response.json({ data: [{ id: "available" }] }));
+    await handlers.onTestApiKey({ type: "test_api_key", provider: "hedgehog", apiKey: "fixture" });
+    expect(fetch).toHaveBeenCalledWith("https://fixture.test/v1/chat/completions", expect.any(Object));
+    await handlers.onSaveSettings({ type: "save_settings", reloadPersistedLlm: true, ...latest });
+    expect(harness.setModel).toHaveBeenCalledWith(expect.objectContaining({ id: "available" }));
+    expect(JSON.parse(readFileSync(join(userDir, "llm-settings.json"), "utf8"))).toEqual(latest);
   });
 
   it("allows a keyless custom provider to clear a previous API key", async () => {

@@ -2,7 +2,7 @@
 name: gen-ppt
 description: >
     Generate presentations as editable PPTX from JSON (default) or self-contained HTML slides from Markdown when explicitly requested. Keep text, shapes, and tables editable; use native charts only for PowerPoint targets and PNG charts for Keynote/universal targets. Use for slide decks, pitch decks, meeting presentations, PowerPoint/PPTX, HTML/web slides, Markdown-to-slides, and interactive browser presentations. Does not create .key files, Google Slides-only exports, or video.
-version: 2.4.3
+version: 2.4.4
 ---
 
 # GenPPT — Presentation Generator
@@ -17,6 +17,13 @@ version: 2.4.3
 Resolve scripts relative to this SKILL.md and use absolute paths for all I/O files.
 
 HTML slide images may use native absolute paths (including Windows drive paths) or paths relative to the Markdown file. Prefer forward slashes in Markdown/HTML image attributes on Windows.
+
+## Visual direction
+
+- Follow the user's style or reference; otherwise infer a suitable direction from the audience and purpose. Carry it through typography, palette, backgrounds, image treatment and spacing.
+- Compose each slide around its message. Use hierarchy, alignment and generous breathing room; vary layouts with the content while keeping the deck coherent. Let content determine slide count and density.
+- Make backgrounds part of the composition: color, imagery, texture or restrained decoration should support the chosen style and preserve text/chart contrast. Themes and example layouts are starting points; use supported custom elements when useful.
+- Review rendered slides individually for legibility, clipping and overlap, then as a set for rhythm and visual consistency. Refine crowded or weak compositions rather than shrinking everything to fit. If visual inspection is unavailable, report that limit.
 
 ## PPTX workflow
 
@@ -40,7 +47,7 @@ node <skill_dir>/scripts/validate-pptx.mjs <output.pptx> [--libreoffice] [--keyn
 
 `--keynote` recognizes Keynote and Keynote Creator Studio and rejects PptxGenJS decks that retain native charts. Use `--powerpoint` as the release gate for PowerPoint delivery; if unavailable, report the deck as PowerPoint-unverified. LibreOffice is supplementary and cannot certify PowerPoint or Keynote behavior. Never label a structural-only run as viewer-validated.
 
-5. Deliver only the exact tested artifact. Give every revision a unique basename containing GenPPT `v2.4.3` plus a task ID or timestamp; report its absolute path, byte count, and SHA-256.
+5. Deliver only the exact tested artifact. Give every revision a unique basename containing GenPPT `v2.4.4` plus a task ID or timestamp; report its absolute path, byte count, and SHA-256.
 
 ### Configuration essentials
 
@@ -81,7 +88,7 @@ Write Markdown with `---` on its own line between slides, then run:
 node <skill_dir>/scripts/md-to-slides.mjs <input.md> <output.html> [--theme=<name>] [--title="Tab Title"]
 ```
 
-- Use `#` for the title slide and `##`/`###` headings thereafter; typically create 10–20 slides with 3–6 bullets each.
+- Use `#` for the title slide and `##`/`###` headings thereafter; choose slide count and content density to suit the narrative.
 - Images from absolute local paths or URLs are embedded as base64; never leave external references. File and inline-base64 image payloads are validated and limited to 50 MiB decoded; SVG is acceptable only in HTML mode.
 - Put ECharts option JSON in a fenced `echarts` block so the runtime renders it; do not paste it as plain text.
 - Output includes keyboard/touch navigation, fullscreen (`F`), overview (`O`), and Home/End support.

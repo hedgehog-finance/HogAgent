@@ -1,3 +1,5 @@
+import { userInputQuestion } from "./protocol/user-input.ts";
+import type { AgentToolRegistry } from "./tool-registry.ts";
 import { isDeliveryDecision, parseDeliveryDecision, stripDeliveryDecision } from "./protocol/agent-result-schema.ts";
 import { withInstructionScope, type InstructionScope } from "./instruction-scope.ts";
 import type { DeepReadonly, RuntimeContextSnapshot } from "./runtime-context.ts";
@@ -53,6 +55,7 @@ import { ContextCompactionError } from "./compaction-manager.ts";
 import { parseLongTaskGroupResult, stripLongTaskGroupResult } from "./protocol/agent-result-schema.ts";
 import { resolveArtifactFile } from "./artifacts/artifact-protocol.ts";
 import { recoveryDeliveryDecision } from "./artifacts/artifact-policy.ts";
+import { getAutomationRuntime } from "./automation/runtime.ts";
 
 const log = createLogger("long-task");
 
@@ -113,9 +116,8 @@ let _clarificationRounds = 0;
 
 /**
  * Set when a "[Continue Task]" dispatch resumes an orchestration that is
- * suspended on a clarification question: the dispatch means "stop asking,
- * just execute", so no further [ASK_USER] suspension may happen within this
- * orchestration. The classification captured in the suspended continuation
+ * suspended on a clarification question: omit optional clarification guidance,
+ * while explicit requests for required input still suspend. The classification captured in the suspended continuation
  * closure is immutable, hence a module-level override. Reset wherever the
  * pending orchestration is cleared and at every fresh orchestration start.
  */
@@ -124,7 +126,6 @@ let _forceNoClarification = false;
 export function forceNoFurtherClarification(): void {
   _forceNoClarification = true;
 }
-const MAX_CLARIFICATION_ROUNDS = 5;
 
 export function hasPendingOrchestration(): boolean {
   return _pendingOrchestration !== null;
@@ -154,6 +155,7 @@ interface OrchestrationState {
   currentGroupIdx: number;
   maxIterations: number;
   userClarificationAnswer: string;
+  pendingQuestion?: string;
   groupFilesMapData: GroupFilesTracker;
   replyTrackerData?: GroupReplyTracker;
   notesTrackerData?: GroupNotesTracker;
@@ -333,14 +335,16 @@ function getArchivedOrchestrationStatePath(sessionTaskDir: string): string {
 }
 
 /** Write orchestration state to disk (best-effort, logs warning on failure). */
-export function persistOrchestrationState(sessionTaskDir: string, state: OrchestrationState): void {
+export function persistOrchestrationState(sessionTaskDir: string, state: OrchestrationState): boolean {
   const path = getOrchestrationStatePath(sessionTaskDir);
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
     writeFileSync(temporary, JSON.stringify(state, null, 2), { encoding: "utf-8", flag: "wx", mode: 0o600 });
     renameSync(temporary, path);
+    return true;
   } catch (err) {
     log.warn("Failed to persist orchestration state", { error: String(err) });
+    return false;
   } finally {
     try { if (existsSync(temporary)) unlinkSync(temporary); } catch { /* Preserve the original persistence diagnostic. */ }
   }
@@ -577,14 +581,14 @@ export async function resumeInterruptedOrchestration(
     await getDeliveryManager()?.restoreCompletedDelivery(state.deliveryDecision, state.artifactIdentity?.runId);
     emitEvent({ type: "status_update", message: "上次编排已完成，仅恢复已声明的文件交付。" });
     emitEvent({ type: "turn_end", has_tool_results: false, content: state.finalContent ?? "",
-      delivery_decision: recoveryDeliveryDecision(state.deliveryDecision) });
+      delivery_decision: recoveryDeliveryDecision(state.deliveryDecision), artifact_control_stripped: true });
     return;
   }
-  const clarification = userInput ? appendClarification(state.userClarificationAnswer, userInput) : state.userClarificationAnswer;
+  const reply = userInput || (state.status === 'clarification_suspended' && continuationDirective
+    ? wrapContinuationDirectiveAsClarification(extractContinuationUserDirective(continuationDirective)) : '');
+  const clarification = reply ? appendClarification(state.userClarificationAnswer, reply) : state.userClarificationAnswer;
   if (state.status === 'clarification_suspended' && state.groups.length === 0) {
-    await executeLongTask(state.classification, deps, continuationDirective
-      ? appendClarification(clarification, wrapContinuationDirectiveAsClarification(extractContinuationUserDirective(continuationDirective)))
-      : clarification);
+    await executeLongTask(state.classification, deps, clarification);
     return;
   }
 
@@ -634,7 +638,7 @@ export async function resumeInterruptedOrchestration(
 
 /** Detect [ASK_USER] marker in LLM response text. */
 function hasAskUserMarker(text: string): boolean {
-  return /\[ASK_USER\]/.test(text);
+  return userInputQuestion(text) !== undefined;
 }
 
 
@@ -645,9 +649,7 @@ function stripAskUserMarker(text: string): string {
 
 /** Extract question text after [ASK_USER] marker. */
 function extractQuestion(text: string): string {
-  const idx = text.indexOf("[ASK_USER]");
-  if (idx === -1) return "";
-  return text.slice(idx + "[ASK_USER]".length).trim();
+  return userInputQuestion(text) ?? '';
 }
 
 /**
@@ -734,29 +736,43 @@ async function promptAllowingClarification(
     throw new MainLlmFatalError(`Main LLM key unavailable or quota exhausted: ${response.errorMessage}`);
   }
 
-  if (allowClarification) {
-    const text = extractTextFromResponse(response);
-    if (hasAskUserMarker(text)) {
-      if (_clarificationRounds < MAX_CLARIFICATION_ROUNDS) {
-        _clarificationRounds++;
-        suspendForClarification(text, classification, deps, userClarificationAnswer);
-      } else {
-        // Max rounds reached — strip the marker
-        const strippedText = stripAskUserMarker(text);
-        return { ...response, content: [{ type: "text", text: strippedText }] };
-      }
-    }
+  const text = extractTextFromResponse(response);
+  if (hasAskUserMarker(text)) {
+    // skipClarification suppresses optional questions, never an explicit request for required input.
+    _clarificationRounds++;
+    suspendForClarification(text, classification, deps, userClarificationAnswer);
   }
 
   return response;
 }
 
-/** Emit question as chat bubble, save state, and throw to suspend orchestration. */
+/** A user-input boundary must be durable before the current Run is released. */
+export function persistClarificationState(
+  classification: AuditClassification,
+  deps: LongTaskDeps,
+  userClarificationAnswer = '',
+  pendingQuestion?: string,
+): void {
+  const checkpoint = readOrchestrationState(deps.sessionTaskDir);
+  const previous = checkpoint?.status === 'completed' ? null : checkpoint;
+  const now = new Date().toISOString();
+  const saved = persistOrchestrationState(deps.sessionTaskDir, {
+    steps: [], groups: [], completedGroupIds: [], currentGroupIdx: 0,
+    maxIterations: deps.auditConfig.maxIterations, groupFilesMapData: {}, replyTrackerData: {}, createdAt: now,
+    ...previous,
+    artifactIdentity: orchestrationArtifactIdentity(deps),
+    status: 'clarification_suspended', classification, userClarificationAnswer, pendingQuestion, updatedAt: now,
+  });
+  if (!saved) throw new Error('Unable to save clarification checkpoint; the task cannot safely wait for a reply');
+}
+
+/** Save state, emit the question if needed, and throw to suspend orchestration. */
 function suspendForClarification(
   responseText: string,
   classification: AuditClassification,
   deps: LongTaskDeps,
   userClarificationAnswer: string,
+  emitQuestion = true,
 ): never {
   // Abort wins over suspension: do NOT persist a clarification_suspended state,
   // otherwise the next user message would wrongly resume the aborted task.
@@ -767,6 +783,7 @@ function suspendForClarification(
   const question = extractQuestion(responseText);
   const header = "\u2753 I need to clarify something:\n\n";
   const fullText = header + question;
+  persistClarificationState(classification, deps, userClarificationAnswer, question);
 
   // Exit internal mode FIRST so the frontend renders this as a chat bubble,
   // not a collapsed thinking section. executeLongTask's finally block will
@@ -775,11 +792,12 @@ function suspendForClarification(
   setInternalMode(false);
 
   // Emit as chat bubble
-  deps.emitEvent({ type: "message_start", role: "assistant" } as RpcEvent);
-  deps.emitEvent({ type: "message_update", role: "assistant", delta: fullText } as RpcEvent);
-  deps.emitEvent({ type: "message_end" } as RpcEvent);
+  if (emitQuestion) {
+    deps.emitEvent({ type: "message_start", role: "assistant" } as RpcEvent);
+    deps.emitEvent({ type: "message_update", role: "assistant", delta: fullText } as RpcEvent);
+    deps.emitEvent({ type: "message_end" } as RpcEvent);
+  }
   // Signal agent turn complete so frontend re-enables the send button
-  deps.emitEvent({ type: "agent_end", message_count: 1 } as RpcEvent);
 
   // Save state — continuation will be set by the caller
   _pendingOrchestration = {
@@ -789,34 +807,8 @@ function suspendForClarification(
     clarificationRounds: _clarificationRounds,
   };
 
-  // Persist suspended state for crash/restart recovery
-  const _suspendedState = readOrchestrationState(deps.sessionTaskDir);
-  if (_suspendedState) {
-    _suspendedState.status = "clarification_suspended";
-    _suspendedState.userClarificationAnswer = userClarificationAnswer;
-    _suspendedState.updatedAt = new Date().toISOString();
-    persistOrchestrationState(deps.sessionTaskDir, _suspendedState);
-  } else {
-    // Planning-phase suspension: no state file exists yet (it is first written after
-    // Phase 2 grouping). Persist a minimal record (empty steps/groups) so restart
-    // detection (hasIncompleteOrchestration) knows a clarification is pending.
-    persistOrchestrationState(deps.sessionTaskDir, {
-      artifactIdentity: orchestrationArtifactIdentity(deps),
-      status: "clarification_suspended",
-      classification,
-      steps: [],
-      groups: [],
-      completedGroupIds: [],
-      currentGroupIdx: 0,
-      maxIterations: deps.auditConfig.maxIterations,
-      userClarificationAnswer,
-      groupFilesMapData: {},
-      replyTrackerData: {},
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    });
-  }
-
+  deps.emitEvent({ type: "turn_end", has_tool_results: false, content: fullText, reason: "waiting_for_user" } as RpcEvent);
+  deps.emitEvent({ type: "agent_end", message_count: 1, reason: "waiting_for_user" } as RpcEvent);
   throw new OrchestrationSuspendedError(question, classification);
 }
 
@@ -868,6 +860,10 @@ export async function runOrchestrationTurn(
     await run();
     succeeded = true;
   } catch (err) {
+    if (getAutomationRuntime()?.hasHandoff()) {
+      callerOwnsTermination = true;
+      throw err;
+    }
     if (err instanceof OrchestrationAbortedError || err instanceof ContextCompactionError) {
       callerOwnsTermination = true;
       throw err;
@@ -901,9 +897,6 @@ export async function runOrchestrationTurn(
     if (!callerOwnsTermination && !hasPendingOrchestration() && !isAbortRequested()) {
       setInternalMode(false);
       deps.emitEvent({ type: "internal_mode", active: false });
-      // This closes orchestration mode, not the run. The following agent_end
-      // carries its outcome; only a successful run may finalize delivery.
-      deps.emitEvent({ type: "orchestration_completed" });
       if (!deferAgentEndToCaller) {
         // Finalization failure retains the completed checkpoint and is converted
         // here into the turn's single error boundary. The next recovery retries
@@ -916,6 +909,9 @@ export async function runOrchestrationTurn(
             finalized = false;
             failureDetail = error instanceof Error ? error.message : String(error);
           }
+          // Delivery is asynchronous: an abort can archive the checkpoint while
+          // hooks are settling. Preserve it and let the owning Prompt cancel.
+          if (isAbortRequested()) throw new OrchestrationAbortedError();
           if (finalized) {
             clearOrchestrationState(deps.sessionTaskDir);
             removeArchivedOrchestrationState(deps.sessionTaskDir);
@@ -926,8 +922,13 @@ export async function runOrchestrationTurn(
             deps.emitEvent({ type: "error", error: failureDetail });
           }
         }
+        // Delivery cancellation transfers both terminal events to the caller.
+        deps.emitEvent({ type: "orchestration_completed" });
         deps.emitEvent({ type: "agent_end", message_count: 1,
           reason: succeeded ? "completed" : "error", ...(failureDetail ? { error: failureDetail } : {}) });
+      } else {
+        // Audit fallback continues the owning Prompt in Standard mode.
+        deps.emitEvent({ type: "orchestration_completed" });
       }
     }
   }
@@ -937,6 +938,7 @@ export async function runOrchestrationTurn(
 
 export interface LongTaskDeps {
   mainHarness: AgentHarness;
+  toolRegistry: AgentToolRegistry;
   auditModelObj: Model<any>;
   auditConfig: AuditModelConfig;
   env: ExecutionEnv;
@@ -1204,7 +1206,7 @@ async function generateExecutionPlan(
     classification.optimizedPrompt + buildPlanningInstruction(detectLanguage(classification.optimizedPrompt), workflowBasedSkill);
 
   try {
-    await deps.mainHarness.setActiveTools(activeToolNames.filter(name => name === "read"));
+    await deps.toolRegistry.setActiveTools(deps.mainHarness, activeToolNames.filter(name => name === "read"));
     // At most one tool-free correction; do not rerun discovery or business work.
     for (let attempt = 0; attempt < 2; attempt++) {
       const response = await promptAllowingClarification(deps, prompt, classification, userClarificationAnswer, "planning");
@@ -1225,7 +1227,7 @@ async function generateExecutionPlan(
       });
       if (attempt === 0) {
         deps.emitEvent({ type: "thinking", role: "assistant", delta: "[Long Task] Invalid plan format; requesting one JSON correction..." });
-        await deps.mainHarness.setActiveTools([]);
+        await deps.toolRegistry.setActiveTools(deps.mainHarness, []);
         prompt = `Your previous response did not provide a complete, valid execution plan. Return only a non-empty JSON array of steps for the original task. Each step must have a unique non-empty string id and a non-empty string description; optional group, skill and workflowStage must be strings. Keep the plan concise enough to finish in this reply. Do not execute the task, call tools, write files, or return task results.\n` +
           `Example: [{"id":"step_1","group":"group_1","description":"Complete the requested analysis following the relevant Skill"}]` +
           langInstruction(detectLanguage(classification.optimizedPrompt));
@@ -1234,7 +1236,7 @@ async function generateExecutionPlan(
     return [];
   } finally {
     // Restore the exact execution surface, including on abort/failure/clarification.
-    await deps.mainHarness.setActiveTools(activeToolNames);
+    await deps.toolRegistry.setActiveTools(deps.mainHarness, activeToolNames);
   }
 }
 
@@ -1294,13 +1296,13 @@ function buildExecutionPrompt(
         `- All working files (reports, charts, data, drafts, etc.) MUST be written to the project directory (${projectDir})`,
         `- Business deliverables, when the task requires them, MUST be written to \`${projectDir}/${projectDeliverablesDirectory()}/\`; name the primary one \`final-output-<short_title>.<ext>\` unless the request or Skill specifies an exact different name. Pure source/config/raw-data tasks must not create a placeholder deliverable`,
         `- Do NOT write files directly in the workspace root directory (${workspaceDir})`,
-        `- Text-only results may be returned in content with an empty output_files array. Persist files only when the request or applicable Skill requires them; never create placeholder files`,
+        `- Text-only results may be returned in content with an empty output_files array. Persist files only when the request or applicable Skill requires them, or needed to retain evidence for later steps; never create placeholder files`,
         `- If the output content is large and needs to be written in multiple passes to the same file, use partial section editing or replacement (edit tool) to avoid truncation or loss from single-pass writes`,
       ].join("\n")
     : [
         `- All output files (reports, charts, data, etc.) must be saved to the session task directory (${sessionTaskDir})`,
         `- Do not write files directly in the workspace root directory (${workspaceDir})`,
-        `- Text-only results may be returned in content with an empty output_files array. Persist files only when the request or applicable Skill requires them; never create placeholder files`,
+        `- Text-only results may be returned in content with an empty output_files array. Persist files only when the request or applicable Skill requires them, or needed to retain evidence for later steps; never create placeholder files`,
         `- If the output content is large and needs to be written in multiple passes to the same file, use partial section editing or replacement (edit tool) to avoid truncation or loss from single-pass writes`,
       ].join("\n");
 
@@ -1921,7 +1923,7 @@ async function sendFinalNotification(
     // inside the same cleanup boundary so display flags cannot leak to the next turn.
     const deliveryManager = getDeliveryManager();
     deliveryManager?.setDeliveryRestricted(false);
-    await deps.mainHarness.setActiveTools([]);
+    await deps.toolRegistry.setActiveTools(deps.mainHarness, []);
     await deps.mainHarness.setResources({ skills: [] });
     if (isAbortRequested()) throw new OrchestrationAbortedError();
     setHarnessFinalizationDeferred(true);
@@ -1938,12 +1940,20 @@ async function sendFinalNotification(
         throw new Error(`Final delivery prompt failed: ${errorMessage}`);
       }
     }
+    const text = extractTextFromResponse(finalResponse);
+    if (hasAskUserMarker(text)) {
+      suspendForClarification(text, classification, deps, userClarificationAnswer, false);
+    }
     const checkpoint = readOrchestrationState(deps.sessionTaskDir);
     if (checkpoint) {
-      const text = finalResponse?.content.filter(block => block.type === "text").map(block => (block as { text: string }).text).join("\n") ?? "";
       persistOrchestrationState(deps.sessionTaskDir, { ...checkpoint, status: "completed",
         artifactIdentity: orchestrationArtifactIdentity(deps), deliveryDecision: parseDeliveryDecision(text), finalContent: stripDeliveryDecision(text), updatedAt: new Date().toISOString() });
     }
+  } catch (error) {
+    if (!(error instanceof OrchestrationSuspendedError)) throw error;
+    _pendingOrchestration!.continuation = answer => sendFinalNotification(
+      deps, classification, auditResult, accumulatedFiles, executionSummary, appendClarification(userClarificationAnswer, answer),
+    );
   } finally {
     setHarnessFinalizationDeferred(false);
     setSuppressUserBubble(false);

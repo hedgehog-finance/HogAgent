@@ -1,3 +1,5 @@
+import { Session } from "../../src/vendor/agent/harness/session/session.ts";
+import { registerApiProvider, unregisterApiProviders } from "../../src/vendor/ai/api-registry.ts";
 import { mkdtempSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -165,7 +167,17 @@ describe("SubAgentExtension", () => {
     const parent = new AbortController();
     simulateTurns([{ text: "invalid" }, { text: validResult, beforeReply: () => parent.abort() }]);
     const result = await (ctx.tools.get("spawn_sub_agent") as any).execute("call", { task_description: "task", max_turns: 2 }, parent.signal);
-    expect(result.details).toMatchObject({ status: "timeout", turns_used: 2, output_files: [], content: "" });
+    expect(result.details).toMatchObject({ status: "cancelled", turns_used: 2, output_files: [], content: "" });
+  });
+
+  it("distinguishes an elapsed deadline from parent cancellation", async () => {
+    vi.spyOn(AgentHarness.prototype, "abort").mockResolvedValue({ clearedSteer: [], clearedFollowUp: [] });
+    vi.spyOn(AgentHarness.prototype, "prompt").mockImplementation(async () => {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      return { content: [], stopReason: "aborted" } as any;
+    });
+    const result = await (ctx.tools.get("spawn_sub_agent") as any).execute("deadline", { task_description: "task", timeout_seconds: 0.001 });
+    expect(result.details).toMatchObject({ status: "timeout", error: "Execution timed out" });
   });
 
   it("reports provider failure without spending a format repair turn", async () => {
@@ -189,6 +201,29 @@ describe("SubAgentExtension", () => {
       prompt.mockRestore();
       removeListener.mockRestore();
     }
+  });
+
+  it("does not dispatch after parent cancellation during Harness preparation", async () => {
+    let release!: () => void;
+    let preparing = false;
+    const parent = new AbortController();
+    const stream = vi.fn(() => { throw new Error("provider must not start"); });
+    const build = Session.prototype.buildContext;
+    vi.spyOn(Session.prototype, "buildContext").mockImplementation(async function (this: Session) {
+      const context = await build.call(this);
+      preparing = true;
+      await new Promise<void>(resolve => { release = resolve; });
+      return context;
+    });
+    registerApiProvider({ api: "openai-completions", stream, streamSimple: stream }, "sub-cancel-test");
+    try {
+      const pending = (ctx.tools.get("spawn_sub_agent") as any).execute("cancelled", { task_description: "fixture" }, parent.signal);
+      await vi.waitFor(() => expect(preparing).toBe(true));
+      parent.abort(); release();
+      const result = await pending;
+      expect(result.details.status).toBe("cancelled");
+      expect(stream).not.toHaveBeenCalled();
+    } finally { unregisterApiProviders("sub-cancel-test"); }
   });
 
   it("accepts declared files only from Session and managed Project roots", () => {

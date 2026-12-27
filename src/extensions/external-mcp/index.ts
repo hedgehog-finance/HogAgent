@@ -4,6 +4,7 @@ import type { AgentTool } from "../../vendor/agent/types.ts";
 import type { HogAgentContext, IExtension } from "../../utils/types.ts";
 import { ExternalMcpClientManager, allowedDirectToolNames } from "../../mcp/client-manager.ts";
 import type { ExternalMcpConfig } from "../../mcp/config.ts";
+import { getAutomationRuntime, type AutomationRuntime } from "../../automation/runtime.ts";
 
 const log = createLogger("external-mcp");
 
@@ -55,6 +56,8 @@ export class ExternalMcpExtension implements IExtension {
     this.manager.setCatalogChangedHandler(() => {
       this.pendingToolExposureRefresh = true;
     });
+    const automation = getAutomationRuntime();
+    if (automation) this.setAutomationObserver(automation);
     try {
       await this.manager.initialize();
     } catch (error) {
@@ -119,6 +122,18 @@ export class ExternalMcpExtension implements IExtension {
     await this.requireManager().reload();
     await this.reconcileToolExposure();
     return this.getServers();
+  }
+
+  setAutomationObserver(runtime: AutomationRuntime): void {
+    runtime.setObserver((invocation, signal) => this.requireManager().observeAutomation(invocation, signal));
+    runtime.setControllerPidsResolver(() => this.requireManager().getManagedProcessIds());
+  }
+
+  async onHarnessReplaced(): Promise<void> {
+    // Profiles belong to a business Session, not a long-lived RPC process.
+    await this.reloadServers();
+    const automation = getAutomationRuntime();
+    if (automation) this.setAutomationObserver(automation);
   }
 
   async onAgentAbort(): Promise<void> {

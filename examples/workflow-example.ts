@@ -67,29 +67,29 @@ async function main(): Promise<void> {
   // ── Step 2: Initial conversation ──────────────────────────────────────────
   console.log();
   console.log(colorize("▶ Step 2: Sending initial prompt...", colors.yellow));
-  console.log(colorize("  User: Please introduce the main sector classifications of the A-share market.", colors.white + colors.bold));
+  console.log(colorize("  User: What are the main types of data charts?", colors.white + colors.bold));
   process.stdout.write(colorize("\n  Assistant: ", colors.cyan + colors.bold));
 
   const response1 = client.waitForResponse(30000);
   const started = client.once("agent_start", 5000);
-  await client.prompt("请介绍一下A股市场的主要板块分类。");
+  await client.prompt("请介绍几种常见的数据图表。");
   await started;
 
   // ── Step 3: Use steer for guidance ─────────────────────────────────────────
   console.log();
   console.log(colorize("▶ Step 3: Using steer to guide agent behavior...", colors.yellow));
-  console.log(colorize("  Steering instruction: \"Please use more concise language, one sentence per sector\"", colors.gray));
+  console.log(colorize("  Steering instruction: \"Please use more concise language, one sentence per chart type\"", colors.gray));
 
-  await client.steer("请用更简洁的语言，每个板块一句话。");
+  await client.steer("请用更简洁的语言，每种图表一句话。");
   console.log(colorize("  ✓ Steer instruction injected", colors.green));
 
   // ── Step 4: Use follow_up for follow-up ────────────────────────────────────
   console.log();
   console.log(colorize("▶ Step 4: Sending follow_up question...", colors.yellow));
-  console.log(colorize("  User: What sub-sectors does the technology sector include?", colors.white + colors.bold));
+  console.log(colorize("  User: When should I use a line chart?", colors.white + colors.bold));
   process.stdout.write(colorize("\n  Assistant: ", colors.cyan + colors.bold));
 
-  await client.followUp("其中科技板块包含哪些细分领域？");
+  await client.followUp("什么情况下适合使用折线图？");
   await response1;
 
   // ── Step 5: Query state ────────────────────────────────────────────────────
@@ -117,11 +117,11 @@ async function main(): Promise<void> {
   // ── Step 7: Continue conversation after compaction ─────────────────────────
   console.log();
   console.log(colorize("▶ Step 7: Continue conversation after compaction (verify context retained)...", colors.yellow));
-  console.log(colorize("  User: Among the technology sectors mentioned earlier, which performed best in 2024?", colors.white + colors.bold));
+  console.log(colorize("  User: Which of the charts we discussed would best show monthly visitor trends?", colors.white + colors.bold));
   process.stdout.write(colorize("\n  Assistant: ", colors.cyan + colors.bold));
 
   const response3 = client.waitForResponse(30000);
-  await client.prompt("刚才提到的科技板块中，哪些在2024年表现最好？");
+  await client.prompt("刚才提到的图表中，哪种最适合展示每月访客数的变化？");
   await response3;
 
   // ── Step 8: Create new session ─────────────────────────────────────────────

@@ -1,5 +1,6 @@
 import { fetchModelsForProvider } from "../model-updater.ts";
 import { modelMediaCapabilities } from "../media/context.ts";
+import { getAutomationRuntime } from '../automation/runtime.ts';
 /**
  * Model & Settings RPC Handlers
  *
@@ -12,7 +13,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { HogAgentConfig, RpcCommand, RpcEvent } from "../utils/types.ts";
 import { emitEvent } from "../rpc.ts";
 import { createLogger } from "../utils/logger.ts";
-import { configModelToAgentModel, selectDefaultModelConfig } from "../model-utils.ts";
+import { configModelToAgentModel, HEDGEHOG_DEFAULT_BASE_URL, selectDefaultModelConfig } from "../model-utils.ts";
 import { listConfiguredModels } from "../configuration-service.ts";
 import {
   DEFAULT_AUDIT_MAX_ITERATIONS,
@@ -23,8 +24,9 @@ import {
   mergeLlmSettingsPatch,
   loadSystemConfig,
   normalizeAuditMaxIterations,
+  resolveLlmPreferences,
   savePersistedLlmSettings,
-  saveSystemConfig,
+  saveSystemPreferences,
 } from "../config.ts";
 import type { PersistedLlmSettings, SandboxMode } from "../config.ts";
 import { applyExtensionConfigUpdates } from "../extensions/index.ts";
@@ -43,6 +45,7 @@ export function createModelHandlers(deps: HandlerDeps, state: HandlerMutableStat
       type: "state",
       model: harnessRef.current.getModel().id,
       capabilities: deps.getCapabilitiesFn(),
+      automation: getAutomationRuntime()?.snapshot(),
       provider: config.llmProvider.provider,
       base_url: config.llmProvider.baseUrl || "",
       thinking_level: harnessRef.current.getThinkingLevel(),
@@ -71,7 +74,7 @@ export function createModelHandlers(deps: HandlerDeps, state: HandlerMutableStat
     );
     await harnessRef.current.setModel(model);
     log.info("Model changed", { modelId });
-    emitEvent({ type: "model_changed", model_id: modelId, media: modelMediaCapabilities(model) });
+    emitEvent({ type: "model_changed", model_id: modelId, media: modelMediaCapabilities(model), automation: getAutomationRuntime()?.snapshot() });
   }
 
   // ─── onSetThinkingLevel ──────────────────────────────────────────────
@@ -129,12 +132,12 @@ export function createModelHandlers(deps: HandlerDeps, state: HandlerMutableStat
       if (!isDeepStrictEqual(credentials(command as PersistedLlmSettings), credentials(latest))) {
         throw new Error("LLM credentials changed while settings were queued; reapply settings or restart HogAgent");
       }
-      command = { type: "save_settings", ...latest };
+      command = { type: "save_settings", ...resolveLlmPreferences(latest) };
     }
     const provider = command.provider as string | undefined;
     const apiKey = command.apiKey as string | undefined;
     const baseUrl = command.baseUrl as string | undefined;
-    const modelId = command.modelId as string | undefined;
+    let modelId = command.modelId as string | undefined;
     const thinkingLevel = command.thinkingLevel as string | undefined;
     const quickThinkingLevel = command.quickThinkingLevel as string | undefined;
     const providerApiKeys = command.providerApiKeys as Record<string, string> | undefined;
@@ -165,13 +168,14 @@ export function createModelHandlers(deps: HandlerDeps, state: HandlerMutableStat
       && (rawSystemConfig === null || typeof rawSystemConfig !== "object" || Array.isArray(rawSystemConfig))) {
       throw new Error("systemConfig must be an object");
     }
+    if (rawSystemConfig && ["memoryEnabled", "memoryMcpKbUrl", "memory"].some(key => Object.hasOwn(rawSystemConfig, key))) {
+      throw new Error("Native memory settings are retired; refresh the client. Use hog-gateway-tools or configure an external memory service through MCP.");
+    }
     const systemConfig = rawSystemConfig as {
       sandboxMode?: unknown;
       compressorEnabled?: boolean;
       compressThreshold?: number;
       subagentMaxTurns?: number;
-      memoryEnabled?: boolean;
-      memoryMcpKbUrl?: string;
     } | undefined;
     if (systemConfig?.sandboxMode !== undefined && !isSandboxMode(systemConfig.sandboxMode)) {
       throw new Error("sandboxMode must be enabled, fallback, or disabled");
@@ -230,11 +234,11 @@ export function createModelHandlers(deps: HandlerDeps, state: HandlerMutableStat
           apiKey: mergedEndpoints.audit.apiKey ?? "",
           baseUrl: mergedEndpoints.audit.baseUrl ?? "",
           modelId: mergedEndpoints.audit.modelId ?? "",
-          minPassScore: audit.minPassScore ?? existingSettings.audit?.minPassScore ?? 70,
+          minPassScore: audit.minPassScore ?? existingSettings.audit?.minPassScore ?? Number(process.env["HOGAGENT_AUDIT_MIN_PASS_SCORE"] ?? 70),
           maxIterations: normalizeAuditMaxIterations(
             audit.maxIterations !== undefined
               ? audit.maxIterations
-              : hasExistingMaxIterations ? existingSettings.audit!.maxIterations : DEFAULT_AUDIT_MAX_ITERATIONS,
+              : hasExistingMaxIterations ? existingSettings.audit!.maxIterations : process.env["HOGAGENT_AUDIT_MAX_ITERATIONS"] ?? DEFAULT_AUDIT_MAX_ITERATIONS,
             "save_settings.audit.maxIterations",
           ),
         };
@@ -269,14 +273,17 @@ export function createModelHandlers(deps: HandlerDeps, state: HandlerMutableStat
     // stale existingSettings or config.llmProvider.models[0] fallback (Bug: model reset).
     if (hasLlmFields && !reloadPersistedLlm) {
       const settings: PersistedLlmSettings = {
-        provider: effectiveProvider,
-        apiKey: mergedEndpoints.apiKey ?? "",
-        baseUrl: mergedEndpoints.baseUrl ?? "",
-        modelId: mergedEndpoints.modelId
-          || selectDefaultModelConfig(config.llmProvider.provider, config.llmProvider.models ?? [])?.id,
+        // A preference-only save must not copy runtime environment credentials to disk.
+        ...((provider || hasApiKey || hasBaseUrl) && {
+          provider: effectiveProvider,
+          apiKey: mergedEndpoints.apiKey ?? "",
+          baseUrl: mergedEndpoints.baseUrl ?? "",
+        }),
+        modelId: mergedEndpoints.modelId,
         thinkingLevel: thinkingLevel || existingSettings.thinkingLevel || "medium",
         quickThinkingLevel: quickThinkingLevel ?? existingSettings.quickThinkingLevel ?? "off",
         providerApiKeys: Object.keys(mergedProviderApiKeys).length > 0 ? mergedProviderApiKeys : undefined,
+        providerBaseUrls: mergedEndpoints.providerBaseUrls,
         audit: mergedAudit,
         compaction: mergedCompaction,
       };
@@ -285,52 +292,9 @@ export function createModelHandlers(deps: HandlerDeps, state: HandlerMutableStat
 
     // 4.5. Save system config (explicit cache, showCacheStats, extensions) to hogagent.json
     if (explicitCache !== undefined || showCacheStats !== undefined || systemConfig !== undefined) {
-      const sysCfg = loadSystemConfig();
-      if (explicitCache !== undefined) sysCfg.explicitCache = explicitCache;
-      if (showCacheStats !== undefined) sysCfg.showCacheStats = showCacheStats;
-      if (systemConfig !== undefined) {
-        if (systemConfig.sandboxMode !== undefined) {
-          sysCfg.sandboxMode = systemConfig.sandboxMode as SandboxMode;
-          delete sysCfg.sandboxEnabled;
-        }
-        sysCfg.extensions = sysCfg.extensions ?? [];
-        // content-compressor: enabled toggle + textThreshold (validate numeric)
-        if (systemConfig.compressorEnabled !== undefined || systemConfig.compressThreshold !== undefined) {
-          const idx = sysCfg.extensions.findIndex(e => e.name === "content-compressor");
-          const ext = idx >= 0 ? { ...sysCfg.extensions[idx] } : { name: "content-compressor", enabled: false, config: {} as Record<string, unknown> };
-          if (systemConfig.compressorEnabled !== undefined) {
-            ext.enabled = systemConfig.compressorEnabled;
-          }
-          if (systemConfig.compressThreshold !== undefined) {
-            const val = Number(systemConfig.compressThreshold);
-            if (Number.isFinite(val) && val > 0) {
-              ext.config = { ...ext.config, textThreshold: val };
-            }
-          }
-          if (idx >= 0) sysCfg.extensions[idx] = ext; else sysCfg.extensions.push(ext);
-        }
-        // sub-agent: maxTurns (validate numeric)
-        if (systemConfig.subagentMaxTurns !== undefined) {
-          const val = Number(systemConfig.subagentMaxTurns);
-          if (Number.isFinite(val) && val > 0) {
-            const idx = sysCfg.extensions.findIndex(e => e.name === "sub-agent");
-            const ext = idx >= 0 ? sysCfg.extensions[idx] : { name: "sub-agent", enabled: true, config: {} };
-            ext.config = { ...ext.config, maxTurns: val };
-            if (idx >= 0) sysCfg.extensions[idx] = ext; else sysCfg.extensions.push(ext);
-          }
-        }
-        // memory: cross-session persistent memory (enabled toggle + Gateway KB MCP URL)
-        if (systemConfig.memoryEnabled !== undefined || systemConfig.memoryMcpKbUrl !== undefined) {
-          const mem = sysCfg.memory ?? { enabled: false };
-          if (systemConfig.memoryEnabled !== undefined) mem.enabled = systemConfig.memoryEnabled;
-          if (systemConfig.memoryMcpKbUrl !== undefined) {
-            const url = String(systemConfig.memoryMcpKbUrl).trim();
-            if (url) mem.mcpKbUrl = url;
-          }
-          sysCfg.memory = mem;
-        }
-      }
-      saveSystemConfig(sysCfg);
+      const sysCfg = saveSystemPreferences({
+        explicitCache, showCacheStats, ...systemConfig, sandboxMode: systemConfig?.sandboxMode as SandboxMode | undefined,
+      });
       log.info("System config updated", { explicitCache, showCacheStats, systemConfig });
 
       // Push runtime updates to loaded extensions — persisting hogagent.json alone
@@ -371,6 +335,9 @@ export function createModelHandlers(deps: HandlerDeps, state: HandlerMutableStat
     // 6. Update model if specified
     if (modelId) {
       config.llmProvider.models = await fetchModelsForProvider(config.llmProvider.provider, config.llmProvider.baseUrl, config.llmProvider.apiKey);
+      if (reloadPersistedLlm && existingSettings.modelId === undefined) {
+        modelId = selectDefaultModelConfig(config.llmProvider.provider, config.llmProvider.models)?.id ?? modelId;
+      }
       const modelConfig = config.llmProvider.models?.find((model) => model.id === modelId);
       const sysCfg = loadSystemConfig();
       const model = configModelToAgentModel(
@@ -443,6 +410,9 @@ export function createModelHandlers(deps: HandlerDeps, state: HandlerMutableStat
     if (hasLlmFields) {
       savedEvent.provider = provider || existingSettings.provider || config.llmProvider.provider;
       savedEvent.modelId = modelId || existingSettings.modelId || harnessRef.current.getModel().id;
+      // Report the saved preference, not Quick's temporary runtime override.
+      const savedThinkingLevel = thinkingLevel || existingSettings.thinkingLevel;
+      if (savedThinkingLevel) savedEvent.thinkingLevel = savedThinkingLevel;
     }
     savedEvent.media = modelMediaCapabilities(harnessRef.current.getModel());
     emitEvent(savedEvent as RpcEvent);
@@ -486,8 +456,10 @@ export function createModelHandlers(deps: HandlerDeps, state: HandlerMutableStat
     // Resolve effective base URL
     let effectiveBase = baseUrl;
     if (!effectiveBase) {
+      const settings = loadPersistedLlmSettings(true);
       const defaults: Record<string, string> = {
-        hedgehog: "https://api.ciweiai.com/api/llm/v1",
+        hedgehog: (settings.provider === "hedgehog" && settings.baseUrl) || settings.providerBaseUrls?.hedgehog
+          || (config.llmProvider.provider === "hedgehog" && config.llmProvider.baseUrl) || HEDGEHOG_DEFAULT_BASE_URL,
         openai: "https://api.openai.com/v1",
         anthropic: "https://api.anthropic.com",
         google: "https://generativelanguage.googleapis.com/v1beta",

@@ -1,4 +1,17 @@
 {
+  "groups": {
+    "create": "＋ 新建分组",
+    "rename": "重命名分组",
+    "delete": "删除分组",
+    "move": "移动到分组",
+    "none": "未分组",
+    "keep": "删除后保留全部会话，移至未分组。",
+    "cancel": "取消",
+    "save": "确定",
+    "saving": "正在保存…",
+    "invalid": "请输入不重复的分组名称（1–80 个字符）。",
+    "failed": "保存失败，请刷新会话列表后重试。"
+  },
   "nav": {
     "chat": "对话",
     "skills": "技能",
@@ -144,10 +157,6 @@
     "compressThresholdHint": "工具返回结果超过此token数时自动压缩。默认：5000。",
     "subagentMaxTurns": "子 Agent 最大轮数",
     "subagentMaxTurnsHint": "子 Agent 达到此 LLM 轮数后强制停止。默认：50。",
-    "memoryEnabled": "持久记忆",
-    "memoryEnabledHint": "通过 Gateway KB MCP Server 启用跨会话记忆，注册 memory_save / memory_search 工具。下次会话生效。",
-    "memoryMcpKbUrl": "记忆 MCP 服务地址",
-    "memoryMcpKbUrlHint": "Gateway KB MCP Server 端点。由 Gateway 自动写入，如无自定义需求请保持默认。",
     "showCacheStats": "显示缓存统计",
     "showCacheStatsHint": "在 LLM 用量信息中显示 cache_read / cache_write token 数量。"
   },
@@ -286,7 +295,7 @@
     "validJsonRequired": "必须是有效 JSON"
   },
   "logo": {
-    "subtitle": "金融投研Agent"
+    "subtitle": "通用 AI 智能体"
   },
   "commands": {
     "title": "可用命令",

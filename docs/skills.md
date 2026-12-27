@@ -1,6 +1,6 @@
 # HogAgent Skill System Documentation
 
-> 2026-09-07 布局更新：当前目录、提示词、凭据与恢复规则以 [统一工作空间](unified-workspace.md) 为准；下文旧路径及历史审计结论仅用于兼容/迁移背景，不再作为执行配置。
+Current inventory and default exposure: [Skills, extensions and tools](capability-inventory.md). This guide describes the current loader and five bundled Skills; [unified workspace](unified-workspace.md) defines artifact and instruction paths.
 
 ## What is a Skill?
 
@@ -12,13 +12,13 @@ Skills are the **knowledge layer** — they tell the agent _what it can do_ and 
 
 Workspace installations use `.hogagent/skills/<name>/`. RPC Git installation and Web Git/ZIP installation share name validation: only letters, digits, underscores, hyphens and dots are accepted; `..` and trailing dots are rejected so a name cannot select the parent/current directory or a Windows trailing-dot alias. This also applies to Web management operations. RPC installation refuses disk changes during an active instruction snapshot.
 
-Updates use unique hidden staging and backup names (`.<name>.tmp-<uuid>` / `.<name>.bak-<uuid>`); installed Skills named `<name>.tmp` or `<name>.bak` are not staging areas. ZIP uploads use unique hidden temporary files. ZIP extraction rejects links and special filesystem entries in addition to path traversal, accepting only regular files and directories. No legacy workspace-root Skill discovery is added.
+HogAgent and Gateway reserve hidden `.<name>.tmp-<suffix>` and `.<name>.bak-<suffix>` directories for staging and backup. Ordinary Skills named `<name>.tmp` or `<name>.bak` remain valid. ZIP uploads use unique hidden temporary files. ZIP extraction rejects links and special filesystem entries in addition to path traversal, accepting only regular files and directories. No legacy workspace-root Skill discovery is added.
 
 RPC Git and Web Git/ZIP share `installSkillDirectory`: both first installs and updates populate a hidden candidate and require a regular `SKILL.md` with loader-compatible name/description frontmatter before publication. Version comparison is unchanged. A failed candidate is removed; failed replacement attempts restore the old directory. After successful publication, old-backup and upload-ZIP cleanup are best effort and logs retained paths without reporting the installed version as failed. This is local synchronous publication with rollback on an ordinary error, not a promise of crash recovery between every filesystem operation.
 
 ### Skill Dependencies
 
-Node-based skills declare their dependencies in a per-skill `package.json`. All skill dependencies are also aggregated into HogAgent's root `package.json`, so a single `npm install` at the HogAgent root covers every built-in skill (skill scripts resolve modules via the upward `node_modules` search from the HogAgent tree). When packaging for distribution, `hedgehog-gateway/scripts/bundle-skills.sh` additionally runs `npm install --omit=dev` inside each skill directory so the shipped bundle is self-contained and does not depend on the packaging machine's local state.
+Node-based skills declare their dependencies in a per-skill `package.json`. All bundled Skill dependencies are also aggregated into HogAgent's root `package.json`, so a single `npm install` at the HogAgent root covers every built-in skill (skill scripts resolve modules via the upward `node_modules` search from the HogAgent tree). When packaging for distribution, `hedgehog-gateway/scripts/bundle-skills.sh` additionally runs `npm install --omit=dev` inside each skill directory so the shipped bundle is self-contained and does not depend on the packaging machine's local state.
 
 Every `SKILL.md` whose directory contains a `package.json` must include a dependency reminder. The official package may describe modules as pre-installed, but source checkouts and independently copied Skills must run `npm install --omit=dev --prefix '<skill_dir>'` before first use. Declaring a module in `package.json` does not install it, and `ERR_MODULE_NOT_FOUND` should be treated as an incomplete dependency installation rather than a shell-quoting failure.
 
@@ -63,50 +63,27 @@ version: 1.0.0
 | `description` | Yes | Multi-line description with triggers, applicable scenarios, and blocking scenarios. Use YAML `>` folded syntax. |
 | `version` | No | Semantic version of the skill |
 
-> The system prompt only shows `name` and `description`. The full SKILL.md body is loaded on-demand when the LLM reads the file.
+> The system prompt catalog shows `name`, `description` and the Skill file path. The full SKILL.md body is loaded on-demand when the LLM reads the file.
 
-### `hog-memory` system prompt integration
+### Unified long-term memory Skill
 
-An available skill whose frontmatter name is exactly `hog-memory` enables the
-dedicated `memory_guidance` system-prompt segment even when the built-in Memory
-Extension is disabled or has no Gateway MCP URL. The segment includes the
-skill's description and workspace-derived
-`<workspaceDir>/.hogagent/skills/hog-memory/SKILL.md` path, and directs the agent to read
-and follow the skill before performing memory operations.
+When `hog-gateway-tools` is installed and read/bash are available, the prompt directs relevant retrieval and explicitly authorized single-memory writes through that Skill. Quick never enables this segment. The retired hog-memory and hog-kb-tools names are excluded from the model-visible catalog. Gateway owns automatic Work/business/opted-in Chat capture, so Agent writes must not duplicate them. Distilled knowledge is limited to 1800 cl100k_base tokens. Updates use `expected_revision` and uncertain writes require read-back verification. No native memory tools or extension fallback remain.
 
-The built-in Memory Extension takes priority over the skill. If both are
-available, only the `memory_extension` prompt section is emitted and
-`hog-memory` is omitted from the model-visible `available_skills` catalog. The
-`hog_memory_skill` section is a fallback used only when the extension is
-unavailable; it does not assume the extension's `memory_save`/`memory_search`
-schemas.
+Gateway removes old memory/KB Skill directories only when their contents match an official fingerprint or an unchanged managed manifest. Customized, unknown and symbolic-link copies are preserved and logged for manual migration, without blocking synchronization of `hog-gateway-tools` from the configured workspace Skill source. Preserving a custom directory does not re-enable HogAgent's retired native tools or expose those old Skill names to the model.
 
-The fallback guidance mirrors the extension's tag and relevant-search rules.
-Both persist only when the user request or standing workspace policy authorizes
-it, never transient/sensitive content by default. The fallback uses `save` and `search` operations
-without embedding CLI paths or command templates.
-It also points to the CLI's `recall`, `update`, `delete`, and `list` operations.
+Gateway synchronizes [`hog-gateway-tools`](https://github.com/hedgehog-finance/hedgehog-skills/tree/main/hogagent/hog-gateway-tools) into the workspace from its configured Skill source. See [history access for memory capture](orchestrator-integration.md#full-history-for-agent-memory).
 
-Skill instructions are read completely across bounded pages, continuing to EOF if
-truncated. `raw=true` only skips optional result compression and never bypasses read limits; there is no 500-line exemption from reading instructions. Bulk data
-still uses bounded reads. Native tools and Skill/project scripts can implement
-Gateway calls; product prompts prohibit LLM-improvised raw requests, not these
-implementation paths. No new invocation gate is added.
-
-Work attribution is an extension-only runtime behavior: `memory_save` forwards
-the trusted current task `work_id` when Gateway supplied one and omits it
-otherwise. The `hog-memory` fallback must not invent a Work ID when none is
-available.
+The Skill exposes save/search/recall/update/list/delete through authenticated General MCP. Native `memory_save`/`memory_search` tools and the WebUI memory toggle are not prerequisites. Standalone clients may install this Skill and configure Gateway URL/Token without being managed by Gateway. For a different provider, use the existing External MCP client and that provider's tool definitions; changing this Skill's URL alone does not make it provider-neutral.
 
 ### Naming Conventions
 
-- **Skill directory name**: `kebab-case` (e.g., `gen-chart`, `doc-convert`, `fin-calc`)
+- **Skill directory name**: `kebab-case` (e.g., `gen-chart`, `doc-convert`, `table-convert`)
 - **Tool names**: `snake_case` (e.g., `math_calc`, `web_search`, `deliver_files`)
 - **Relationship**: A skill named `my-skill` typically provides a tool named `my_skill`
 
 ---
 
-## Built-in Tools
+## Tools used by Skills
 
 HogAgent includes six always-registered Pi-style file tools plus a conditional, legacy-named Bash tool. They do not require a skill. On macOS/Linux, `hogagent.json.sandboxMode` selects strict isolation (`enabled`), isolation with a warning-marked bare-shell fallback (`fallback`), or the default direct shell (`disabled`). Windows does not support the sandbox, ignores the setting, and exposes a platform-marked `UNSANDBOXED` Windows PowerShell or verified Git Bash in every mode; `cmd.exe` is unsupported:
 
@@ -120,13 +97,21 @@ HogAgent includes six always-registered Pi-style file tools plus a conditional, 
 | `find` | Find files by name pattern |
 | `ls` | List directory contents |
 
-Additional tools: `math_calc`, `web_search`, `web_fetch`; explicitly enabled content compression may add `get_tool_details` and `query_tool_result`; other extensions may add `spawn_sub_agent`, `deliver_files`, `memory_save`, and `memory_search`.
+Additional tools: `math_calc`, `web_search`, `web_fetch`; explicitly enabled content compression may add `get_tool_details` and `query_tool_result`; other extensions may add `spawn_sub_agent`, `deliver_files`.
 
 Built-in Skills keep commands on one line and use one cross-platform parameter protocol. A top-level object containing only safe non-empty single-line strings, finite numbers, and booleans is passed as named arguments. Any object/array/`null`, multiline or quoting-sensitive value, or numeric/boolean-looking string that must retain string type goes in UTF-8 JSON created with the file tool. Agent-created parameter files use a unique `tmp-<skill-name>-<id>.json` basename, never the reserved `.hedgehog/` protocol directory, and are deleted after use. The CLI receives only the path through its documented file option; nested JSON and mixed payload sources are forbidden. macOS/Linux sandbox boundaries still apply, while Windows is explicitly `UNSANDBOXED`.
 
 ---
 
+## Bundled Skills
+
+The repository ships five instruction packages listed below. Each linked `SKILL.md` and its scripts define the current CLI contract. Additional workspace Skills are discovered separately and do not become model tools.
+
 ### doc-convert
+
+Source: [doc-convert/SKILL.md](../skills/doc-convert/SKILL.md).
+
+Version 2.1.3 adds style-led PDF typography and Markdown element guidance, including table readability, code wrapping, captions and page breaks. Use task-specific CSS or styled HTML and inspect the rendered result.
 
 **Description:** Convert between document formats (Markdown/HTML to PDF, PDF to Markdown, DOCX to HTML/Markdown). Supports optional LLM-based high-fidelity parsing.
 
@@ -143,6 +128,8 @@ Built-in Skills keep commands on one line and use one cross-platform parameter p
 ---
 
 ### gen-chart
+
+Source: [gen-chart/SKILL.md](../skills/gen-chart/SKILL.md).
 
 **Description:** Generate charts and diagrams using Vega-Lite or Mermaid.
 
@@ -163,9 +150,13 @@ Built-in Skills keep commands on one line and use one cross-platform parameter p
 
 ### gen-ppt
 
+Source: [gen-ppt/SKILL.md](../skills/gen-ppt/SKILL.md).
+
+Version 2.4.4 adds concise guidance for style-led slide composition, backgrounds, whitespace and visual review, with layout and slide count driven by content.
+
 Version 2.4.3 fixes HTML slide image resolution for Windows drive paths. Local images may use native absolute paths or paths relative to the Markdown input; use forward slashes in Markdown/HTML image attributes on Windows. Paths containing spaces and Chinese characters are supported.
 
-**Description:** Generate presentations in two modes — defaults to native .pptx (editable in PowerPoint/Keynote/Google Slides) from JSON configuration; opt-in HTML web slides (.html, self-contained, plays in browser) from Markdown. Supports 9 layout types (title, section, content, two-column, image-text, chart, table, closing, blank), 10 financial color themes, charts (native types or pre-rendered image via `chart.type: "image"`), tables, images, and custom positioned elements (PPTX mode). Text fields support inline formatting: Markdown (`**bold**`, `*italic*`, `~~strike~~`, `` `code` ``) and HTML tags (`<strong>`, `<em>`, `<u>`, `<sub>`, `<sup>`, `<br>`, `<center>`). Images should be PNG/JPG — SVG paths are auto-substituted with a same-name .png when available. HTML mode supports standard Markdown syntax with keyboard/touch/button navigation and overview mode.
+**Description:** Generate presentations in two modes — defaults to native .pptx (editable in PowerPoint/Keynote/Google Slides) from JSON configuration; opt-in HTML web slides (.html, self-contained, plays in browser) from Markdown. Supports 9 layout types (title, section, content, two-column, image-text, chart, table, closing, blank), 10 color themes, charts (native types or pre-rendered image via `chart.type: "image"`), tables, images, and custom positioned elements (PPTX mode). Text fields support inline formatting: Markdown (`**bold**`, `*italic*`, `~~strike~~`, `` `code` ``) and HTML tags (`<strong>`, `<em>`, `<u>`, `<sub>`, `<sup>`, `<br>`, `<center>`). Images should be PNG/JPG — SVG paths are auto-substituted with a same-name .png when available. HTML mode supports standard Markdown syntax with keyboard/touch/button navigation and overview mode.
 
 **Scripts provided:**
 - `scripts/gen-ppt.mjs` — Convert JSON configuration to native PPTX file (default mode)
@@ -188,56 +179,9 @@ node scripts/md-to-slides.mjs <input.md> <output.html> [--theme=<name>] [--title
 
 ---
 
-### fin-calc
-
-**Description:** Professional financial calculator skill powered by the FinMaster library. Supports PV, FV, PMT, NPV, IRR, RATE, and remaining loan term calculations via `scripts/call-api.js`.
-
-**Scripts provided:**
-- `scripts/call-api.js` — Local FinMaster calculation script
-
-**Usage:**
-
-```bash
-node scripts/call-api.js pv --rate 0.05 --nper 5 --pmt -1000
-node scripts/call-api.js <method> --params-file <workspace>/tmp-fin-calc-<id>.json
-```
-
-**Supported methods:**
-
-| Method | Required params | Description |
-|--------|----------------|-------------|
-| `pv` | rate, nper, pmt | Present value |
-| `fv` | rate, nper, pmt | Future value |
-| `pmt` | rate, nper, pv | Payment per period |
-| `npv` | rate, cashFlows | Net present value |
-| `irr` | cashFlows | Internal rate of return |
-| `rate` | nper, pmt, pv | Interest rate per period |
-| `remaining-loan-term` | startDateStr, loanTerm, loanTermUnit | Remaining loan months |
-
-**Examples:**
-
-```bash
-# Present value: 5 years at 5%, receiving $1000/year
-node scripts/call-api.js pv '{"rate":0.05,"nper":5,"pmt":-1000}'
-# → { "method": "pv", "result": 4329.48 }
-
-# Future value: 60 months at 0.5%/month, saving $200/month
-node scripts/call-api.js fv '{"rate":0.005,"nper":60,"pmt":-200}'
-# → { "method": "fv", "result": 13954.01 }
-
-# IRR: investment return calculation
-node scripts/call-api.js irr '{"cashFlows":[-10000,3000,4000,5000,6000]}'
-# → { "method": "irr", "result": 0.2489 }
-```
-
-**Notes:**
-- All rate values use decimal form (0.05 = 5%)
-- Cash outflows are negative, inflows are positive
-- Requires the `finmaster` npm package (bundled in HogAgent root dependencies; no per-skill install needed)
-
----
-
 ### table-convert
+
+Source: [table-convert/SKILL.md](../skills/table-convert/SKILL.md).
 
 **Description:** Convert spreadsheet files (.xlsx, .xls, .csv) to JSON arrays or Markdown tables.
 
@@ -276,102 +220,9 @@ node scripts/convert.mjs multi.xlsx dummy --sheet=list
 
 ---
 
-### tech-indicators
-
-**Description:** Calculate 50+ technical analysis indicators and 35 candlestick patterns (75 total) locally from OHLCV JSON data. Based on fast-technical-indicators library, no network required.
-
-**Scripts provided:**
-- `scripts/calc.mjs` — Indicator calculation engine
-
-**Usage:**
-```bash
-node scripts/calc.mjs <data.json> <output> [--indicators=sma,ema,rsi,...] [--params=<file.json>] [--format=json|markdown]
-```
-
-**Options:**
-
-| Option | Default | Description |
-|--------|---------|-------------|
-| `--indicators` | `sma,ema,rsi,macd,bollingerbands` | Comma-separated indicator names, supports `all` for all 75 indicators |
-| `--params` | none | JSON file path for custom parameter overrides |
-| `--format` | `json` | Output format: `json` or `markdown` |
-| `--list` | — | List all supported indicator names |
-
-**Input format:** JSON array of OHLCV objects:
-```json
-[
-  {"date": "2024-01-02", "open": 187.13, "high": 188.44, "low": 186.60, "close": 187.68, "volume": 41266200}
-]
-```
-
-**Supported indicator categories:**
-- **Trend:** SMA, EMA, WMA, WEMA, MACD, PSAR, SuperTrend, Aroon, IchimokuCloud, Trix, DPO, LinearRegression, MAEnvelope
-- **Oscillators:** RSI, StochasticRSI, CCI, WilliamsR, ROC, PPO, KST, UltimateOscillator, PriceOscillator, Stochastic, KDJ
-- **Channels:** BollingerBands, DonchianChannels, KeltnerChannels, ChandelierExit
-- **Volume:** OBV, VWAP, ADL, MFI, ForceIndex
-- **Volatility:** ATR, SD, VolatilityIndex
-- **Candlestick patterns (35):** Doji, Hammer, SpinningTop, Marubozu, ShootingStar, BullishEngulfing, BearishEngulfing, MorningStar, EveningStar, ThreeWhiteSoldiers, ThreeBlackCrows, etc.
-
-**Examples:**
-```bash
-# Default indicators (SMA, EMA, RSI, MACD, BollingerBands)
-node scripts/calc.mjs ohlcv.json result.json
-
-# Custom indicators
-node scripts/calc.mjs ohlcv.json result.json --indicators=rsi,macd,stochastic,atr
-
-# Candlestick pattern detection
-node scripts/calc.mjs ohlcv.json patterns.json --indicators=doji,hammer,bullishengulfing
-
-# All 74 indicators
-node scripts/calc.mjs ohlcv.json full.json --indicators=all
-
-# Custom parameters
-node scripts/calc.mjs ohlcv.json result.json --indicators=sma,rsi --params=custom_params.json
-
-# Markdown output
-node scripts/calc.mjs ohlcv.json result.md --indicators=sma,rsi,macd --format=markdown
-
-# List all supported indicators
-node scripts/calc.mjs --list
-```
-
-**Requirements:** `fast-technical-indicators` and `markdown-table` npm packages.
-
----
-
-### company-valuation
-
-**Description:** Valuation engine with 23 methods across 3 categories. Relative valuation (PE/PE-TTM/PB/PS/PS-TTM/EV-EBITDA/EV-Revenue/PEG/ARR/P-Active-User/P-GMV/EV-FCF), absolute valuation (DCF with 5 sub-methods / DDM / rNPV / Black-Scholes), and strategic valuation (TAM-SAM-SOM / LTV-CAC / NRR).
-
-**Scripts provided:**
-- `scripts/relative.mjs` — 12 relative valuation methods
-- `scripts/absolute.mjs` — 8 absolute valuation methods (DCF includes 5 sub-methods)
-- `scripts/strategic.mjs` — 3 strategic valuation methods
-
-**Usage:**
-```bash
-node scripts/relative.mjs pe --marketCap 1000000000 --netIncome 80000000
-node scripts/<script>.mjs <method> --params-file <workspace>/tmp-company-valuation-<id>.json
-node scripts/<script>.mjs --help    # list available methods
-```
-
-**Method categories:**
-
-| Category | Script | Methods |
-|----------|--------|--------|
-| Relative | `relative.mjs` | PE, PE-TTM, PB, PS, PS-TTM, EV-EBITDA, EV-Revenue, PEG, ARR, P-Active-User, P-GMV, EV-FCF |
-| Absolute | `absolute.mjs` | DCF (5 variants), DDM, rNPV, Black-Scholes |
-| Strategic | `strategic.mjs` | TAM-SAM-SOM, LTV-CAC, NRR |
-
-**Notes:**
-- Pure calculation engine — no external API calls
-- Financial data is queried by the caller (agent) via skills like `hedgehog-company-index-data` and passed as JSON params
-- DCF supports 5 sub-methods: FCFE-3Stage, FCFE-2Stage, FCFF-3Stage, FCFF-2Stage, Dividend-3Stage
-
----
-
 ### skill-creator
+
+Source: [skill-creator/SKILL.md](../skills/skill-creator/SKILL.md).
 
 **Description:** Create or update focused HogAgent skills, organize optional scripts/references/assets, and validate the result against HogAgent's loading conventions.
 
@@ -404,13 +255,25 @@ When an authored skill requires an API key, its `SKILL.md` must include an `API 
 
 ## Skill Installation
 
+### Optional financial Skills
+
+Starting with 1.2.8, [Hedgehog Skills](https://github.com/hedgehog-finance/hedgehog-skills/tree/main/hogagent) distributes `company-valuation`, `fin-calc` and `tech-indicators` separately. A standalone installation includes only the five [bundled Skills](#bundled-skills). Existing workspace copies remain available.
+
+Copy each selected directory from the repository's `hogagent/` subdirectory into `<workspace>/.hogagent/skills/`. Run `npm install --omit=dev --prefix '<skill_dir>'` with the installed Skill directory as `<skill_dir>`, then [reload and verify](#step-4-reload-and-verify). The repository contains multiple Skills, so its catalogue URL is for browsing. Single-Skill Git installation expects a repository with a root `SKILL.md`. Gateway can synchronize workspace Skills and install dependencies through its configured source.
+
 ### Via RPC Command
 
 ```json
-{"type": "install_skill", "name": "hedgehog-stock-research"}
+{"type": "install_skill", "name": "link-checker"}
 ```
 
-This registers the skill for the current session. The orchestrator is responsible for placing skill files in the appropriate directory.
+`install_skill` refreshes files already on disk. It emits `skill_installed` only when the requested frontmatter name appears in the refreshed inventory. A missing or unloadable name returns `error`. Inspect `capabilities.installed_skills` with `get_state` to verify loading. To download a single Skill from Git, use this command.
+
+```json
+{"type":"install_skill_from_git","url":"https://example.com/my-skill.git"}
+```
+
+The repository must contain a valid root `SKILL.md`. This installs into `<workspace>/.hogagent/skills/<repository-name>/` and refreshes the inventory. The URL above is a placeholder. The [WebUI](web-ui.md#skill-installation) accepts Git and ZIP packages through the same validation and publication logic.
 
 ### Manual File Copy
 
@@ -444,7 +307,9 @@ On startup (and on `reload_config`), HogAgent scans:
 1. `<project_root>/skills/` — Project skills (bundled with HogAgent)
 2. `<workspace>/.hogagent/skills/` — Workspace skills
 
-Each subdirectory is treated as a skill. The directory name is the skill name.
+Discovery requires a regular `SKILL.md` file. A leftover `node_modules/` directory or a hidden installer staging or backup copy cannot override an installed Skill. Discovery leaves these files untouched.
+
+The Web management list uses the selected directory name and scope for updates and removal. Only readable Skills with valid `name` and `description` frontmatter load into the runtime. Web and RPC report the declared `name` in `installed_skills`. Keep the directory and declared names aligned.
 
 ### Two-Level Priority
 
@@ -452,7 +317,7 @@ Each subdirectory is treated as a skill. The directory name is the skill name.
 Workspace skills  >  Project skills
 ```
 
-If both `<project_root>/skills/web-search/` and `<workspace>/.hogagent/skills/web-search/` exist, the **workspace** version takes precedence.
+If both `<project_root>/skills/web-search/` and `<workspace>/.hogagent/skills/web-search/` contain a regular `SKILL.md`, the **workspace** version takes precedence.
 
 ### Auto-Discovery on Startup
 
@@ -464,7 +329,7 @@ Skills are automatically discovered during `createHogAgent()` initialization and
 {
   "type": "ready",
   "capabilities": {
-    "installed_skills": ["gen-chart", "gen-ppt", "doc-convert", "fin-calc", "hedgehog-stock-research"]
+    "installed_skills": ["doc-convert", "gen-chart", "gen-ppt", "skill-creator", "table-convert"]
   }
 }
 ```
@@ -488,10 +353,10 @@ Use `<project_root>/skills` only when intentionally authoring a bundled system s
 ---
 name: my-custom-skill
 description: >
-    Portfolio risk analysis for stock holdings.
-    Applicable: risk metrics, portfolio performance, benchmark comparison.
-    Triggers: portfolio analyze, risk analysis, holdings.
-    Blocking: individual stock analysis, backtesting.
+    Check Markdown documents for missing local links and images.
+    Applicable: documentation reviews and release checks.
+    Triggers: broken links, missing images.
+    Blocking: external URL verification.
 version: 1.0.0
 ---
 
@@ -521,7 +386,7 @@ Check the capabilities:
 {"type": "get_state"}
 ```
 
-The skill should appear in `available_skills`.
+The Skill should appear in `state.capabilities.installed_skills`. The model-visible `available_skills` prompt catalog is separately filtered by conversation mode and retired Skill filtering.
 
 ---
 
@@ -550,7 +415,7 @@ A skill provides **context** (instructions, examples, documentation) while a too
 └─────────────────────────────────────────────────┘
 ```
 
-The skill's `SKILL.md` content is injected into the LLM's context so it understands _when_ and _how_ to use the associated tool. Without the skill, the LLM only sees the tool's JSON schema and brief description.
+The model-visible catalog contains Skill metadata and file paths. Full instructions enter context when the model reads the relevant `SKILL.md`; scripts normally execute through the existing `bash` tool. Loading a Skill does not register its script as a separate callable tool.
 
 ---
 
@@ -567,7 +432,7 @@ The Skill inventory can be refreshed without restarting the process:
 2. The shared Skill inventory and the existing `skillsConfig` object are refreshed in place for future prompts and session rebuilds; the active Harness receives the current mode's newly filtered skills (Quick remains empty).
 3. A `config_reloaded` event is emitted.
 
-The WebUI saves Skill configuration first, then broadcasts this same existing command only to its managed child processes. A stale child's write failure is isolated so the remaining managed sessions still receive the refresh. Gateway retains the same request-correlated FIFO command and acknowledgement boundary. The RPC installation paths use the same refresh operation. `reload_config` does not reload unrelated model, sandbox or extension settings; those retain their dedicated settings/restart paths.
+The WebUI saves Skill configuration first, then broadcasts this same existing command only to its managed child processes. A stale child's write failure is isolated so the remaining managed sessions still receive the refresh. Gateway retains the same request-correlated FIFO command and acknowledgement boundary. The RPC installation paths use the same refresh operation. `reload_config` also resets cached search settings, notifies the search setup UI, applies configuration to already-loaded extensions that support runtime updates, and refreshes automation availability/MCP servers when the automation runtime exists. It does not load a previously disabled extension or rebuild the model/sandbox; those use their dedicated settings/restart paths.
 
 This allows:
 - Adding new skills at runtime
@@ -578,7 +443,7 @@ This allows:
 
 ## skills_config.json
 
-`<HOGAGENT_USER_DIR>/skills_config.json`（默认 `~/.hogagent/skills_config.json`）存储所有技能配置。Gateway 登录、续期、Key 更新和切换用户通过 [HogAgent 配置 API](configuration-api.md)，由 HogAgent 同步已配置及已安装的 hedgehog-* Skill 的 api-key；托管与独立实例必须读取同一环境的持久化配置。同步保留模式标志和其他字段，新安装 Skill 在连接/热加载时补齐。开发数据 Skills 固定使用正式接口和正式用户 Key，不提供端点切换；此前确认暂不在开发中启用的三个旧版数据技能暂不加载、不播种凭据，见[测试禁用说明](configuration.md)。不修改外部技能库、不删除文件，正式模式可用性不变。
+`<HOGAGENT_USER_DIR>/skills_config.json`（默认 `~/.hogagent/skills_config.json`）存储所有技能配置。Gateway 登录、续期、Key 更新和切换用户通过 [HogAgent 配置 API](configuration-api.md)，由 HogAgent 同步已配置及已安装的 hedgehog-* Skill 的 api-key；托管与独立实例必须读取同一环境的持久化配置。同步保留模式标志和其他字段，新安装 Skill 在连接/热加载时补齐。开发隔离以 `development-skill-policy.ts` 为准：非生产且启用隔离开发时，显式 `--skills=off` 关闭全部 Skills；非正式 API 环境排除 `hedgehog-company-index-data`、`hedgehog-macro-industry-data`、`hedgehog-news-reports`，正式 API 环境允许它们正常加载。具体凭据同步见[配置说明](configuration.md)。不修改外部技能库、不删除文件。
 
 托管与独立 Bash 沙箱均允许只读访问这一份共享 Skill 文件，仍拒绝链接文件和写入；其他 HogAgent 凭据文件保持不可读。Bash 环境会移除启动器的 `HEDGEHOG_DEV_LLM_API_KEY` / `HEDGEHOG_DEV_DATA_API_KEY` 临时别名，模型密钥不泄露给脚本；不影响 HogAgent 的正常落盘、数据 Skill 配置和既有 `CIWEIAI_API_KEY` 数据凭据通路。
 
@@ -586,10 +451,10 @@ This allows:
 
 ```json
 {
-  "hedgehog-stock-research": {
+  "link-checker": {
     "api-key": "your-api-key"
   },
-  "hedgehog-macro-industry": {
+  "report-builder": {
     "isLongTaskSpecific": true
   },
   "data-fetcher": {
@@ -662,8 +527,8 @@ const response = await fetch(url, {
 
 | Type | Convention | Example |
 |------|-----------|---------|
-| Skill directory | kebab-case | `hedgehog-stock-research` |
-| Tool name | snake_case | `stock_research` |
+| Skill directory | kebab-case | `link-checker` |
+| Tool name | snake_case | `check_links` |
 | Extension name | kebab-case | `content-compressor` |
 | Extension-provided tool | snake_case | `query_tool_result` |
 
@@ -708,9 +573,9 @@ The files use a strict versioned schema, capability allowlists and environment-v
 Each skill should focus on a single domain or capability. Don't combine unrelated functionality.
 
 ```
-✓ hedgehog-stock-research     — Stock analysis
-✓ hedgehog-macro-industry     — Macro/industry data
-✗ hedgehog-everything         — Too broad
+✓ link-checker   — Check local links and images
+✓ table-convert  — Convert spreadsheets
+✗ everything     — Too broad
 ```
 
 ### 2. Clear, Actionable Descriptions
@@ -718,8 +583,8 @@ Each skill should focus on a single domain or capability. Don't combine unrelate
 The LLM reads the skill description to decide when to use it. Be specific:
 
 ```markdown
-✓ "Search for real-time stock prices, historical data, and financial metrics for A-share listed companies."
-✗ "Does stock stuff."
+✓ "Convert XLSX, XLS and CSV files to JSON or Markdown tables."
+✗ "Does spreadsheet stuff."
 ```
 
 ### 3. Provide Realistic Examples

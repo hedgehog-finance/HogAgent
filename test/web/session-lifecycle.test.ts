@@ -8,6 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startWebServer, type WebServer } from "../../src/web/server.ts";
 import { loadWebJwtService } from "../../src/web/auth.ts";
 import { saveSystemConfig } from "../../src/config.ts";
+import { saveAutomationSettings } from "../../src/automation/config.ts";
+import { WebAutomationSessionStore } from "../../src/automation/web-sessions.ts";
 
 const mocks = vi.hoisted(() => ({ spawn: vi.fn() }));
 vi.mock("node:child_process", async (importOriginal) => ({
@@ -126,6 +128,26 @@ describe("WebUI subprocess lifecycle", () => {
     second.close();
   });
 
+  it('clears busy and automatic recovery when a Long Task waits for input', async () => {
+    saveAutomationSettings({ enabled: true, consentVersion: '2026-11-02' }, 'default');
+    const session = [...server.sessions.values()][0]!;
+    const child = children[0]!;
+    child.stdout.write(JSON.stringify({ type: 'ready', session_id: 'waiting-session', mode: 'long_task' }) + '\n');
+    child.stdout.write(JSON.stringify({ type: 'automation_action', session_id: 'waiting-session' }) + '\n');
+    expect(session.automationActive).toBe(true);
+    expect(new WebAutomationSessionStore().list()).toHaveLength(1);
+    child.stdout.write(JSON.stringify({ type: 'orchestration_resuming', session_id: 'waiting-session' }) + '\n');
+    await vi.waitFor(() => expect(session.busy).toBe(true));
+    child.stdout.write(JSON.stringify({ type: 'agent_end', session_id: 'waiting-session', reason: 'waiting_for_user' }) + '\n');
+    await vi.waitFor(() => expect(session.busy).toBe(false));
+    expect(session.orchestrating).toBe(false);
+    expect(session.automationActive).toBe(false);
+    expect(new WebAutomationSessionStore().list()).toHaveLength(0);
+    const { second, received } = await reconnectClient();
+    expect(received.find(message => message.event?._reconnect)?.event).toMatchObject({ mode: 'long_task', _web_busy: false });
+    second.close();
+  });
+
   it("keeps the reconnect mode aligned with the latest accepted WebUI prompt", async () => {
     const session = [...server.sessions.values()][0]!;
     children[0]!.stdout.write(JSON.stringify({
@@ -147,12 +169,130 @@ describe("WebUI subprocess lifecycle", () => {
   it("ignores queued messages from a replaced socket without sending errors to its replacement", async () => {
     const { session, originalSocket, child, second } = await reconnectClient();
     const send = vi.spyOn(session.ws, "send");
+    const initialBytes = child.stdin.readableLength; // Reconnect may request authoritative state.
     originalSocket.emit("message", Buffer.from("not json"));
     originalSocket.emit("message", Buffer.from(JSON.stringify({ type: "rpc_command", command: { type: "get_state" } })));
     await Promise.resolve();
     expect(send).not.toHaveBeenCalled();
-    expect(child.stdin.readableLength).toBe(0);
+    expect(child.stdin.readableLength).toBe(initialBytes);
     second.close();
+  });
+
+  it("passes distinct host-owned connection and business identities to the child", () => {
+    const session = [...server.sessions.values()][0]!;
+    const [, args, options] = mocks.spawn.mock.calls.at(-1)!;
+    expect(args).toContain(session.activeSessionId);
+    expect(options.env).toMatchObject({ HOGAGENT_WEB_CONNECTION_ID: session.id, HOGAGENT_WEB_USER: 'default' });
+  });
+
+  it("rejects foreign-session payment replies and strips browser-supplied host trust", async () => {
+    const session = [...server.sessions.values()][0]!;
+    const child = children[0]!;
+    ws.send(JSON.stringify({ type: 'rpc_command', command: { type: 'respond_interaction', sessionId: 'foreign', requestId: 'x', revision: 1, runId: 'r', decision: 'approve', _automation_human: true } }));
+    await vi.waitFor(() => expect(messages.some(message => message.event?.error?.includes('different Session'))).toBe(true));
+    expect(child.stdin.readableLength).toBe(0);
+    ws.send(JSON.stringify({ type: 'rpc_command', command: { type: 'get_state', _automation_human: true, _automation_host: true } }));
+    await vi.waitFor(() => expect(child.stdin.readableLength).toBeGreaterThan(0));
+    expect(JSON.parse(child.stdin.read().toString())).toEqual({ type: 'get_state' });
+    ws.send(JSON.stringify({ type: 'rpc_command', command: { type: 'respond_interaction', sessionId: session.activeSessionId, requestId: 'x', revision: 1, runId: 'r', decision: 'reject', _automation_host: true } }));
+    await vi.waitFor(() => expect(child.stdin.readableLength).toBeGreaterThan(0));
+    expect(JSON.parse(child.stdin.read().toString())).toMatchObject({ type: 'respond_interaction', _automation_human: true, decision: 'reject' });
+  });
+
+  it("does not revive an aborted automation from a late action notification or restart timer", async () => {
+    saveAutomationSettings({ enabled: true, consentVersion: '2026-11-02' }, 'default');
+    const session = [...server.sessions.values()][0]!;
+    const child = children[0]!;
+    child.stdout.write(JSON.stringify({ type: 'automation_action', session_id: session.activeSessionId }) + '\n');
+    expect(new WebAutomationSessionStore().list()).toHaveLength(1);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    child.exitCode = 1; child.emit('exit', 1, null);
+    session.ws.emit('message', Buffer.from(JSON.stringify({ type: 'rpc_command', command: { type: 'abort' } })));
+    child.stdout.write(JSON.stringify({ type: 'automation_action', session_id: session.activeSessionId }) + '\n');
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(children).toHaveLength(1);
+    expect(session.automationActive).toBe(false);
+    expect(new WebAutomationSessionStore().list()).toHaveLength(0);
+  });
+
+  it("allows a deliberate new prompt after cancellation without clearing a busy run's index", async () => {
+    saveAutomationSettings({ enabled: true, consentVersion: '2026-11-02' }, 'default');
+    const session = [...server.sessions.values()][0]!;
+    const child = children[0]!;
+    child.stdout.write(JSON.stringify({ type: 'automation_action', session_id: session.activeSessionId }) + '\n');
+    session.ws.emit('message', Buffer.from(JSON.stringify({ type: 'rpc_command', command: { type: 'abort' } })));
+    expect(new WebAutomationSessionStore().list()).toHaveLength(0);
+    session.ws.emit('message', Buffer.from(JSON.stringify({ type: 'rpc_command', command: { type: 'prompt', text: 'new task', mode: 'standard' } })));
+    child.stdout.write(JSON.stringify({ type: 'automation_action', session_id: session.activeSessionId }) + '\n');
+    expect(new WebAutomationSessionStore().list()).toHaveLength(1);
+    session.ws.emit('message', Buffer.from(JSON.stringify({ type: 'rpc_command', command: { type: 'prompt', text: 'queued followup', mode: 'standard' } })));
+    expect(new WebAutomationSessionStore().list()).toHaveLength(1);
+  });
+
+  it("does not let a late action notification revive a completed automation", async () => {
+    saveAutomationSettings({ enabled: true, consentVersion: '2026-11-02' }, 'default');
+    const session = [...server.sessions.values()][0]!;
+    const child = children[0]!;
+    child.stdout.write(JSON.stringify({ type: 'automation_action', session_id: session.activeSessionId }) + '\n');
+    child.stdout.write(JSON.stringify({ type: 'agent_end', session_id: session.activeSessionId }) + '\n');
+    child.stdout.write(JSON.stringify({ type: 'automation_action', session_id: session.activeSessionId }) + '\n');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    child.exitCode = 1; child.emit('exit', 1, null);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(children).toHaveLength(1);
+    expect(new WebAutomationSessionStore().list()).toHaveLength(0);
+  });
+
+  it("preserves the original business Session when reconnecting during the recovery delay", async () => {
+    saveAutomationSettings({ enabled: true, consentVersion: '2026-11-02' }, 'default');
+    const original = [...server.sessions.values()][0]!;
+    children[0]!.stdout.write(JSON.stringify({ type: 'ready', session_id: 'business-retry', mode: 'long_task', capabilities: {} }) + '\n');
+    children[0]!.stdout.write(JSON.stringify({ type: 'automation_action', session_id: 'business-retry' }) + '\n');
+    children[0]!.exitCode = 1; children[0]!.emit('exit', 1, null);
+    const { second, received } = await reconnectClient();
+    expect(server.sessions.get(original.id)).toBe(original);
+    expect(original.child).not.toBe(children[0]);
+    expect(received.find(message => message.event?._reconnect).event.session_id).toBe('business-retry');
+    second.close();
+  });
+
+  it("recovers an admitted write journal even if its stdout action notification was lost", async () => {
+    saveAutomationSettings({ enabled: true, consentVersion: '2026-11-02' }, 'default');
+    const session = [...server.sessions.values()][0]!;
+    new WebAutomationSessionStore().put({ connectionId: session.id, sessionId: session.activeSessionId, user: session.user, workspace: session.workspace, mode: 'standard', updatedAt: new Date().toISOString() });
+    children[0]!.stdout.write('{"type":"message_update","delta":"partial');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    children[0]!.exitCode = 1; children[0]!.emit('exit', 1, null);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(children).toHaveLength(2);
+    expect(session.automationRecovery).toBe(true);
+    children[1]!.stdout.write(JSON.stringify({ type: 'ready', session_id: session.activeSessionId, capabilities: {} }) + '\n');
+    expect(JSON.parse(children[1]!.stdin.read().toString()).type).toBe('prompt');
+  });
+
+  it("restores offline automation with its business Session and mode, then reconnects the existing child", async () => {
+    saveAutomationSettings({ enabled: true, consentVersion: '2026-11-02' }, 'default');
+    const original = [...server.sessions.values()][0]!;
+    new WebAutomationSessionStore().put({ connectionId: 'stale-user', sessionId: 'old-business', user: 'unregistered-user', workspace: join(root, 'missing-workspace'), mode: 'standard', updatedAt: new Date().toISOString() });
+    new WebAutomationSessionStore().put({ connectionId: original.id, sessionId: 'business-recovery', user: original.user, workspace: original.workspace, mode: 'long_task', updatedAt: new Date().toISOString() });
+    await server.shutdown();
+    server = await startWebServer({ port: 0, defaultWorkspace: join(root, 'workspace'), hogagentPath: join(root, 'mock.mjs') });
+    const restored = server.sessions.get(original.id)!;
+    expect(server.sessions.has('stale-user')).toBe(false);
+    expect(restored.activeSessionId).toBe('business-recovery');
+    const recoveredChild = children.at(-1)!;
+    recoveredChild.stdout.write(JSON.stringify({ type: 'ready', session_id: 'business-recovery', mode: 'standard', capabilities: {} }) + '\n');
+    const recovery = JSON.parse(recoveredChild.stdin.read().toString());
+    expect(recovery).toMatchObject({ type: 'prompt', mode: 'long_task' });
+    expect(recovery.text).toContain('Never replay');
+    const token = loadWebJwtService().issue();
+    ws = new WebSocket(`ws://127.0.0.1:${server.port}/?token=${token}`, { origin: `http://127.0.0.1:${server.port}` });
+    const received: any[] = []; ws.on('message', data => received.push(JSON.parse(String(data))));
+    await new Promise<void>((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
+    ws.send(JSON.stringify({ type: 'reconnect', session_id: original.id }));
+    await vi.waitFor(() => expect(received.some(message => message.event?._reconnect)).toBe(true));
+    expect(server.sessions.get(original.id)?.child).toBe(recoveredChild);
+    expect(received.find(message => message.event?._reconnect).event.session_id).toBe('business-recovery');
   });
 
   it("preserves multibyte text split across stdout chunks", async () => {

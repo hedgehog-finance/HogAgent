@@ -10,6 +10,15 @@ describe("path-safety", () => {
     expect(relativePathIfInside("/home/me/workspace", "/home/me/workspace/tasks/report.md")).toBe("tasks/report.md");
   });
 
+  it.each([
+    ["/workspace", "/workspace/..notes/file.txt"],
+    ["C:/workspace", "C:/workspace/..notes/file.txt"],
+    ["//server/share/workspace", "//server/share/workspace/..notes/file.txt"],
+  ])("accepts dot-prefixed children without weakening traversal checks: %s", (root, child) => {
+    expect(isPathInside(root, child)).toBe(true);
+    expect(isPathInside(root, root + "/../outside")).toBe(false);
+  });
+
   it("rejects POSIX same-prefix siblings", () => {
     expect(isPathInside("/home/me/workspace", "/home/me/workspace_evil/report.md")).toBe(false);
     expect(relativePathIfInside("/home/me/workspace", "/home/me/workspace_evil/report.md")).toBeNull();

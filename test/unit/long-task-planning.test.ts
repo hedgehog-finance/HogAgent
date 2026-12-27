@@ -1,3 +1,4 @@
+import { AgentToolRegistry } from "../../src/tool-registry.ts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -47,6 +48,7 @@ describe("Long Task planning boundary", () => {
     const prompts: Array<{ text: string; tools: string[] }> = [];
     const events: RpcEvent[] = [];
     const mainHarness = {
+      getTools: () => ["read", "write", "bash"].map(name => ({ name })),
       getActiveTools: () => activeTools.map(name => ({ name })),
       setActiveTools: vi.fn(async (names: string[]) => { activeTools = [...names]; }),
       setResources: vi.fn(async () => {}),
@@ -61,6 +63,7 @@ describe("Long Task planning boundary", () => {
     };
     const deps = {
       mainHarness,
+      toolRegistry: new AgentToolRegistry(),
       auditConfig: { maxIterations: 1 },
       allTools: [],
       allSkills: [],

@@ -5,7 +5,7 @@
  * YAML frontmatter from SKILL.md files.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { discoverSkills } from "./config.ts";
 import { createLogger } from "./utils/logger.ts";
@@ -24,7 +24,6 @@ function loadSkillsFromDirs(workspaceDir: string): Skill[] {
       continue;
     }
     const skillMdPath = join(descriptor.path, "SKILL.md");
-    if (!existsSync(skillMdPath)) continue;
 
     try {
       const content = readFileSync(skillMdPath, "utf-8");
@@ -57,7 +56,7 @@ function loadSkillsFromDirs(workspaceDir: string): Skill[] {
  * Supports multi-line values using YAML `>` (folded) syntax.
  * Returns null if no frontmatter block is found.
  */
-export function parseSkillFrontmatter(content: string): { name: string; description: string; body: string; workflowBased: boolean } | null {
+export function parseSkillFrontmatter(content: string): { name: string; description: string; version?: string; body: string; workflowBased: boolean } | null {
 
   const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n)?([\s\S]*)$/);
   if (!match) return null;
@@ -93,6 +92,7 @@ export function parseSkillFrontmatter(content: string): { name: string; descript
   return {
     name: result.name?.trim() ?? "",
     description: result.description?.trim() ?? "",
+    ...(result.version?.trim() ? { version: result.version.trim().replace(/^['"]|['"]$/g, "") } : {}),
     body,
     workflowBased: result.workflow_based?.trim().toLowerCase() === "true",
   };

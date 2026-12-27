@@ -1,4 +1,5 @@
 import { userDirectoryName } from "./user-namespace.ts";
+import type { AutomationSettings } from "./automation/config.ts";
 /**
  * HogAgent Configuration Management
  *
@@ -17,15 +18,17 @@ import { userDirectoryName } from "./user-namespace.ts";
  * This is by design — see project documentation for the full priority chain.
  */
 
-import { existsSync, readFileSync, readdirSync, writeFileSync, mkdirSync, unlinkSync, renameSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync, mkdirSync, unlinkSync, renameSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join, resolve, dirname, isAbsolute, normalize, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createLogger } from "./utils/logger.ts";
+import { isSkillInstallCopy } from "./utils/skill-name.ts";
 import { getUserTheme } from "./user-workspace.ts";
 import { DEFAULT_THEME } from "./themes.ts";
-import { HEDGEHOG_DEFAULT_MODEL_ID } from "./model-utils.ts";
+import { HEDGEHOG_DEFAULT_BASE_URL, HEDGEHOG_DEFAULT_MODEL_ID } from "./model-utils.ts";
+import { sameProviderEndpoint } from "./model-updater.ts";
 import type {
   AuditModelConfig,
   AuditResultEntry,
@@ -42,6 +45,16 @@ import type {
 const log = createLogger("config");
 
 export const DEFAULT_AUDIT_MAX_ITERATIONS = 2;
+const DEFAULT_COMPACTION_THRESHOLD = 0.75;
+export const DEFAULT_COMPRESS_THRESHOLD = 5000;
+export const DEFAULT_SUBAGENT_TURNS = 50;
+
+function auditDefaults() {
+  return {
+    minPassScore: Number(process.env["HOGAGENT_AUDIT_MIN_PASS_SCORE"] ?? 70),
+    maxIterations: normalizeAuditMaxIterations(process.env["HOGAGENT_AUDIT_MAX_ITERATIONS"] ?? DEFAULT_AUDIT_MAX_ITERATIONS, "HOGAGENT_AUDIT_MAX_ITERATIONS"),
+  };
+}
 
 /** Retry count is intentionally unbounded by product policy, but must be loop-safe. */
 export function isValidAuditMaxIterations(value: unknown): value is number {
@@ -125,7 +138,7 @@ const DEFAULT_MODELS: ModelConfig[] = [
 const DEFAULT_LLM_PROVIDER: LlmProviderConfig = {
   provider: "hedgehog",
   apiKey: "",
-  baseUrl: "https://api.ciweiai.com/api/llm/v1",
+  baseUrl: HEDGEHOG_DEFAULT_BASE_URL,
   models: DEFAULT_MODELS,
 };
 
@@ -137,12 +150,32 @@ function createDefaultConfig(overrides?: Partial<HogAgentConfig>): HogAgentConfi
     sessionTaskDir: "",
     llmProvider: DEFAULT_LLM_PROVIDER,
     extensions: [],
-    compaction: { autoCompactThreshold: 0.75 },
+    compaction: { autoCompactThreshold: DEFAULT_COMPACTION_THRESHOLD },
     ...overrides,
   };
 }
 
 // ─── Persisted LLM Settings ─────────────────────────────────────────────────
+
+/** Restore a sparse default for readers without treating an empty installation as configured. */
+export function resolveModelPreference(settings: PersistedLlmSettings): PersistedLlmSettings {
+  const resolved = { ...settings };
+  const provider = settings.provider || (settings.apiKey && (process.env["HOGAGENT_LLM_PROVIDER"] || DEFAULT_LLM_PROVIDER.provider));
+  if (provider === "hedgehog" && settings.modelId === undefined) resolved.modelId = HEDGEHOG_DEFAULT_MODEL_ID;
+  return resolved;
+}
+
+/** Resolve omitted preferences for live updates without inventing credentials or provider choices. */
+export function resolveLlmPreferences(settings: PersistedLlmSettings): PersistedLlmSettings {
+  const resolved = resolveModelPreference(settings);
+  resolved.thinkingLevel ??= "medium";
+  resolved.quickThinkingLevel ??= "off";
+  resolved.compaction = { autoCompactThreshold: DEFAULT_COMPACTION_THRESHOLD, ...settings.compaction };
+  if (settings.audit?.provider && settings.audit.provider !== "close") {
+    resolved.audit = { ...auditDefaults(), ...settings.audit };
+  }
+  return resolved;
+}
 
 export interface PersistedLlmSettings {
   provider?: string;
@@ -170,18 +203,31 @@ export interface PersistedLlmSettings {
   };
 }
 
-/** Merge endpoint patches without carrying credentials across provider boundaries. */
+/** Merge endpoint patches without carrying credentials across provider or address changes. */
 export function mergeLlmSettingsPatch(current: PersistedLlmSettings, patch: PersistedLlmSettings): PersistedLlmSettings {
   const provider = patch.provider || current.provider || "hedgehog";
   const providerChanged = provider !== (current.provider || "hedgehog");
   const providerApiKeys = { ...current.providerApiKeys, ...patch.providerApiKeys };
   const next: PersistedLlmSettings = { ...current, ...patch, providerApiKeys };
   if (providerChanged) {
-    next.apiKey = patch.apiKey ?? providerApiKeys[provider] ?? "";
-    next.baseUrl = patch.baseUrl ?? current.providerBaseUrls?.[provider] ?? "";
-    next.modelId = patch.modelId ?? "";
+    // Older settings stored only the active address. Retain it while its matching key is cached.
+    const previous = current.provider || "hedgehog";
+    if (current.apiKey && current.baseUrl && current.apiKey === providerApiKeys[previous]) {
+      next.providerBaseUrls = { ...current.providerBaseUrls, [previous]: current.baseUrl };
+    }
+    const boundUrl = current.providerBaseUrls?.[provider];
+    next.baseUrl = patch.baseUrl ?? boundUrl ?? "";
+    next.apiKey = patch.apiKey ?? (sameProviderEndpoint(provider, next.baseUrl, boundUrl) ? providerApiKeys[provider] : undefined) ?? "";
+    next.modelId = patch.modelId ?? (provider === "hedgehog" ? HEDGEHOG_DEFAULT_MODEL_ID : "");
+  } else if (patch.baseUrl !== undefined && patch.apiKey === undefined && !sameProviderEndpoint(provider, patch.baseUrl, current.baseUrl)) {
+    next.apiKey = "";
   }
-  if (patch.apiKey !== undefined || providerChanged) providerApiKeys[provider] = next.apiKey ?? "";
+  if (patch.apiKey !== undefined) providerApiKeys[provider] = patch.apiKey;
+  if (patch.apiKey !== undefined && (providerChanged || patch.apiKey !== current.apiKey || next.baseUrl !== current.baseUrl || !patch.apiKey)) {
+    next.providerBaseUrls = { ...next.providerBaseUrls };
+    if (patch.apiKey && next.baseUrl) next.providerBaseUrls[provider] = next.baseUrl;
+    else delete next.providerBaseUrls[provider];
+  }
   for (const [name, key] of Object.entries(providerApiKeys)) {
     if (!key) delete providerApiKeys[name];
   }
@@ -191,13 +237,16 @@ export function mergeLlmSettingsPatch(current: PersistedLlmSettings, patch: Pers
     } else {
       const auditProvider = patch.audit.provider ?? current.audit?.provider;
       const changed = auditProvider !== current.audit?.provider;
+      const boundUrl = changed && auditProvider ? next.providerBaseUrls?.[auditProvider] : current.audit?.baseUrl;
+      const addressChanged = patch.audit.baseUrl !== undefined && !sameProviderEndpoint(auditProvider ?? "", patch.audit.baseUrl, boundUrl);
       next.audit = {
         ...current.audit, ...patch.audit,
         ...(changed ? {
           apiKey: patch.audit.apiKey ?? (auditProvider ? providerApiKeys[auditProvider] : undefined) ?? "",
-          baseUrl: patch.audit.baseUrl ?? (auditProvider ? current.providerBaseUrls?.[auditProvider] : undefined) ?? "",
+          baseUrl: patch.audit.baseUrl ?? boundUrl ?? "",
           modelId: patch.audit.modelId ?? "",
         } : {}),
+        ...(addressChanged && patch.audit.apiKey === undefined ? { apiKey: "" } : {}),
       };
     }
   }
@@ -225,7 +274,26 @@ export function loadPersistedLlmSettings(strict = false): PersistedLlmSettings {
 export function savePersistedLlmSettings(settings: PersistedLlmSettings): void {
   const path = getLlmSettingsPath();
   const existing = readConfigObjectForWrite(path);
-  writeConfigObject(path, { ...existing, ...settings });
+  // Preserve credentials, their provider/endpoint binding, and an explicit audit shutdown.
+  const saved: PersistedLlmSettings = { ...existing, ...settings };
+  if ((saved.provider ?? process.env["HOGAGENT_LLM_PROVIDER"] ?? DEFAULT_LLM_PROVIDER.provider) === "hedgehog" && saved.modelId === HEDGEHOG_DEFAULT_MODEL_ID) delete saved.modelId;
+  if (saved.thinkingLevel === "medium") delete saved.thinkingLevel;
+  if (saved.quickThinkingLevel === "off") delete saved.quickThinkingLevel;
+  if (saved.providerApiKeys && !Object.keys(saved.providerApiKeys).length) delete saved.providerApiKeys;
+  if (saved.providerBaseUrls && !Object.keys(saved.providerBaseUrls).length) delete saved.providerBaseUrls;
+  if (saved.audit) {
+    const defaults = auditDefaults();
+    saved.audit = { ...saved.audit };
+    if (saved.audit.maxIterations === defaults.maxIterations) delete saved.audit.maxIterations;
+    if (saved.audit.minPassScore === defaults.minPassScore) delete saved.audit.minPassScore;
+    if (!Object.keys(saved.audit).length) delete saved.audit;
+  }
+  if (saved.compaction) {
+    saved.compaction = { ...saved.compaction };
+    if (saved.compaction.autoCompactThreshold === DEFAULT_COMPACTION_THRESHOLD) delete saved.compaction.autoCompactThreshold;
+    if (!Object.keys(saved.compaction).length) delete saved.compaction;
+  }
+  writeConfigObject(path, saved);
   log.info("Persisted LLM settings", { provider: settings.provider, modelId: settings.modelId });
 }
 
@@ -235,6 +303,7 @@ export const SANDBOX_MODES = ["enabled", "fallback", "disabled"] as const;
 export type SandboxMode = typeof SANDBOX_MODES[number];
 
 export interface SystemConfig {
+  automation?: AutomationSettings;
   /** Bash file-isolation policy. Defaults to disabled. */
   sandboxMode?: SandboxMode;
   /** Legacy boolean: true maps to fallback, false maps to disabled. */
@@ -247,11 +316,6 @@ export interface SystemConfig {
   pythonPath?: string;
   /** Extension enabled/config entries (replaces legacy extensions.json) */
   extensions?: ExtensionConfig[];
-  /** Memory system configuration */
-  memory?: {
-    enabled: boolean;
-    mcpKbUrl?: string;
-  };
 }
 
 export function isSandboxMode(value: unknown): value is SandboxMode {
@@ -273,8 +337,20 @@ function getSystemConfigPath(): string {
 }
 
 /** Load system config from ~/.hogagent/hogagent.json */
-export function loadSystemConfig(): SystemConfig {
-  return readJsonFile<SystemConfig>(getSystemConfigPath()) ?? {};
+export function loadSystemConfig(strict = false): SystemConfig {
+  const config: SystemConfig = strict ? readConfigObjectForWrite(getSystemConfigPath())
+    : readJsonFile<SystemConfig>(getSystemConfigPath()) ?? {};
+  // Restore omitted fields for consumers of the complete runtime shape.
+  if (config.automation && typeof config.automation === "object") {
+    config.automation.enabled ??= false;
+    config.automation.headless ??= false;
+  }
+  if (Array.isArray(config.extensions)) {
+    for (const ext of config.extensions) {
+      if (ext && typeof ext === "object") ext.enabled ??= isExtensionEnabled(ext.name);
+    }
+  }
+  return config;
 }
 
 /** Content compression is opt-in; other extensions retain their existing default. */
@@ -285,20 +361,74 @@ export function isExtensionEnabled(name: string, extensions: ExtensionConfig[] =
 /** Persisted settings for controls; tool inventories separately report live capability. */
 export function getSystemConfigSnapshot(config: SystemConfig = loadSystemConfig()) {
   return {
+    automation: config.automation ?? { enabled: false, headless: false },
     sandboxMode: resolveSandboxMode(config),
     explicitCache: config.explicitCache ?? false,
     showCacheStats: config.showCacheStats ?? false,
     compressorEnabled: isExtensionEnabled("content-compressor", config.extensions),
-    compressThreshold: (config.extensions?.find(e => e.name === "content-compressor")?.config?.textThreshold as number | undefined) ?? 5000,
-    subagentMaxTurns: (config.extensions?.find(e => e.name === "sub-agent")?.config?.maxTurns as number | undefined) ?? 50,
-    memoryEnabled: config.memory?.enabled ?? false,
-    memoryMcpKbUrl: config.memory?.mcpKbUrl ?? "",
+    compressThreshold: (config.extensions?.find(e => e.name === "content-compressor")?.config?.textThreshold as number | undefined) ?? DEFAULT_COMPRESS_THRESHOLD,
+    subagentMaxTurns: (config.extensions?.find(e => e.name === "sub-agent")?.config?.maxTurns as number | undefined) ?? DEFAULT_SUBAGENT_TURNS,
   };
+}
+
+type SystemPreferences = Omit<ReturnType<typeof getSystemConfigSnapshot>, "automation">;
+
+/** Used by both the running agent and the session-free configuration service. */
+export function saveSystemPreferences(patch: Partial<SystemPreferences>): SystemConfig {
+  const config = loadSystemConfig(true);
+  if (patch.sandboxMode !== undefined) {
+    config.sandboxMode = patch.sandboxMode;
+    delete config.sandboxEnabled;
+  }
+  if (patch.explicitCache !== undefined) config.explicitCache = patch.explicitCache;
+  if (patch.showCacheStats !== undefined) config.showCacheStats = patch.showCacheStats;
+  function update(name: string, enabled: boolean | undefined, key: string, value?: number) {
+    if (enabled === undefined && value === undefined) return;
+    const extensions = config.extensions ??= [];
+    let entry = extensions.find(ext => ext.name === name);
+    if (!entry) {
+      entry = { name, enabled: isExtensionEnabled(name) };
+      extensions.push(entry);
+    }
+    if (enabled !== undefined) entry.enabled = enabled;
+    if (value !== undefined && Number.isFinite(value) && value > 0) entry.config = { ...entry.config, [key]: value };
+  }
+  update("content-compressor", patch.compressorEnabled, "textThreshold", patch.compressThreshold);
+  update("sub-agent", undefined, "maxTurns", patch.subagentMaxTurns);
+  saveSystemConfig(config);
+  return config;
 }
 
 /** Save system config to ~/.hogagent/hogagent.json */
 export function saveSystemConfig(config: SystemConfig): void {
-  writeConfigObject(getSystemConfigPath(), config);
+  const saved = structuredClone(config);
+  if (saved.sandboxMode === "disabled") {
+    delete saved.sandboxMode;
+    delete saved.sandboxEnabled;
+  }
+  if (saved.explicitCache === false) delete saved.explicitCache;
+  if (saved.showCacheStats === false) delete saved.showCacheStats;
+  if (saved.automation) {
+    const automation: Partial<AutomationSettings> = saved.automation;
+    if (automation.enabled === false) delete automation.enabled;
+    if (automation.headless === false) delete automation.headless;
+    if (!Object.keys(automation).length) delete saved.automation;
+  }
+  if (saved.extensions) {
+    saved.extensions = saved.extensions.filter(extension => {
+      const entry: Partial<ExtensionConfig> = extension;
+      if (entry.name !== "content-compressor" && entry.name !== "sub-agent") return true;
+      if (entry.enabled === isExtensionEnabled(entry.name)) delete entry.enabled;
+      if (entry.config) {
+        if (entry.name === "content-compressor" && entry.config.textThreshold === DEFAULT_COMPRESS_THRESHOLD) delete entry.config.textThreshold;
+        if (entry.name === "sub-agent" && entry.config.maxTurns === DEFAULT_SUBAGENT_TURNS) delete entry.config.maxTurns;
+        if (!Object.keys(entry.config).length) delete entry.config;
+      }
+      return Object.keys(entry).some(key => key !== "name");
+    });
+    if (!saved.extensions.length) delete saved.extensions;
+  }
+  writeConfigObject(getSystemConfigPath(), saved);
   log.info("Persisted system config", {
     sandboxMode: resolveSandboxMode(config),
     explicitCache: config.explicitCache,
@@ -380,7 +510,7 @@ function loadEnvConfig(): Partial<HogAgentConfig> {
       ...DEFAULT_LLM_PROVIDER,
       ...(provider && { provider }),
       ...(apiKey && { apiKey }),
-      ...(baseUrl && { baseUrl }),
+      baseUrl: baseUrl || (!provider || provider === "hedgehog" ? HEDGEHOG_DEFAULT_BASE_URL : ""),
     };
   }
 
@@ -418,35 +548,35 @@ export function loadConfig(cliArgs?: CliArgs): HogAgentConfig {
   const sysCfg = loadSystemConfig();
   config.extensions.push(...(sysCfg.extensions ?? []));
 
-  // 3.5. Load memory system configuration from hogagent.json
-  if (sysCfg.memory) {
-    config.memory = sysCfg.memory;
-  }
 
   // 5.5. Apply persisted LLM settings (from WebUI save_settings RPC)
   // Note: llm-settings.json has higher priority than env vars for LLM-specific fields.
   // Priority: llm-settings.json > llmConfig (env) > agent.env
   const persisted = loadPersistedLlmSettings();
-  if (persisted.provider) {
-    config.llmProvider = {
-      ...config.llmProvider,
-      provider: persisted.provider,
-      ...(persisted.apiKey !== undefined && { apiKey: persisted.apiKey }),
-      ...(persisted.baseUrl !== undefined && { baseUrl: persisted.baseUrl }),
-    };
-    // Also set env var so child processes and getApiKeyAndHeaders can find it
-    if (persisted.apiKey !== undefined) process.env["HOGAGENT_LLM_API_KEY"] = persisted.apiKey;
-    if (persisted.provider) process.env["HOGAGENT_LLM_PROVIDER"] = persisted.provider;
-    if (persisted.baseUrl !== undefined) process.env["HOGAGENT_LLM_BASE_URL"] = persisted.baseUrl;
+  if (persisted.provider || persisted.baseUrl !== undefined || persisted.apiKey !== undefined) {
+    const defaults = config.llmProvider;
+    const provider = persisted.provider || defaults.provider;
+    const sameProvider = provider === defaults.provider;
+    const baseUrl = persisted.baseUrl ?? (sameProvider ? defaults.baseUrl : undefined)
+      ?? (provider === "hedgehog" ? HEDGEHOG_DEFAULT_BASE_URL : "");
+    const apiKey = persisted.apiKey ?? (sameProvider && sameProviderEndpoint(provider, baseUrl, defaults.baseUrl) ? defaults.apiKey : "");
+    config.llmProvider = { ...defaults, provider, apiKey, baseUrl };
+    // The runtime auth fallback and child processes must see the same key/address pair.
+    process.env["HOGAGENT_LLM_API_KEY"] = apiKey;
+    process.env["HOGAGENT_LLM_PROVIDER"] = provider;
+    process.env["HOGAGENT_LLM_BASE_URL"] = baseUrl;
   }
 
   // 5.6. Load audit model configuration
   // Priority: llm-settings.json audit block > env vars > undefined
   const auditFromSettings = persisted.audit;
   const auditProvider = auditFromSettings?.provider ?? process.env["HOGAGENT_AUDIT_PROVIDER"];
-  const auditApiKey = auditFromSettings?.apiKey ?? process.env["HOGAGENT_AUDIT_API_KEY"];
-  const auditBaseUrl = auditFromSettings?.baseUrl ?? process.env["HOGAGENT_AUDIT_BASE_URL"];
-  const auditModelId = auditFromSettings?.modelId ?? process.env["HOGAGENT_AUDIT_MODEL_ID"];
+  const sameAuditProvider = auditProvider === process.env["HOGAGENT_AUDIT_PROVIDER"];
+  const auditDefaultUrl = sameAuditProvider ? process.env["HOGAGENT_AUDIT_BASE_URL"] : undefined;
+  const auditBaseUrl = auditFromSettings?.baseUrl ?? auditDefaultUrl;
+  const auditApiKey = auditFromSettings?.apiKey ?? (sameAuditProvider && sameProviderEndpoint(auditProvider ?? "", auditBaseUrl, auditDefaultUrl)
+    ? process.env["HOGAGENT_AUDIT_API_KEY"] : undefined);
+  const auditModelId = auditFromSettings?.modelId ?? (sameAuditProvider ? process.env["HOGAGENT_AUDIT_MODEL_ID"] : undefined);
   const hasPersistedAuditMaxIterations = Boolean(auditFromSettings)
     && Object.prototype.hasOwnProperty.call(auditFromSettings, "maxIterations");
   const rawAuditMaxIterations = hasPersistedAuditMaxIterations
@@ -481,7 +611,7 @@ export function loadConfig(cliArgs?: CliArgs): HogAgentConfig {
   if (persistedThreshold !== undefined && !validThreshold) {
     log.warn("Invalid auto-compaction threshold; using default", { value: persistedThreshold, default: 0.75 });
   }
-  config.compaction = { autoCompactThreshold: validThreshold ? persistedThreshold : 0.75 };
+  config.compaction = { autoCompactThreshold: validThreshold ? persistedThreshold : DEFAULT_COMPACTION_THRESHOLD };
 
   // 6. Load custom config file (config source, does NOT override CLI args)
   if (cliArgs?.configPath) {
@@ -535,51 +665,31 @@ export function loadConfig(cliArgs?: CliArgs): HogAgentConfig {
 
 /** Discover skills from project and workspace directories. Workspace overrides project. */
 export function discoverSkills(workspaceDir: string): SkillDescriptor[] {
-  const skills: SkillDescriptor[] = [];
-
-  const projectSkillsDir = join(getProjectRoot(), "skills");
-  const wsSkillsDir = join(workspaceDir, ".hogagent", "skills");
-
-  // Project skills (bundled with hogagent)
-  if (existsSync(projectSkillsDir)) {
+  const skills = new Map<string, SkillDescriptor>();
+  const roots = [
+    [join(getProjectRoot(), "skills"), "project"],
+    [join(workspaceDir, ".hogagent", "skills"), "workspace"],
+  ] as const;
+  for (const [root, source] of roots) {
+    if (!existsSync(root)) continue;
     try {
-      const entries = readdirSync(projectSkillsDir, { withFileTypes: true });
-      for (const entry of entries) {
-        if (entry.isDirectory()) {
-          skills.push({ name: entry.name, path: join(projectSkillsDir, entry.name), source: "project" });
-        }
+      for (const entry of readdirSync(root, { withFileTypes: true })) {
+        // A failed cleanup may leave a complete but unpublished copy on disk.
+        if (!entry.isDirectory() || isSkillInstallCopy(entry.name)) continue;
+        const path = join(root, entry.name);
+        // An upgrade can leave node_modules behind. Check before overriding a bundled Skill.
+        try {
+          if (!lstatSync(join(path, "SKILL.md"), { throwIfNoEntry: false })?.isFile()) continue;
+        } catch { continue; }
+        skills.set(entry.name, { name: entry.name, path, source });
       }
     } catch {
-      log.warn("Failed to read project skills directory");
+      log.warn("Failed to read skills directory", { root });
     }
   }
 
-  // Workspace skills override system ones by name
-  if (existsSync(wsSkillsDir)) {
-    try {
-      const entries = readdirSync(wsSkillsDir, { withFileTypes: true });
-      for (const entry of entries) {
-        if (entry.isDirectory()) {
-          const idx = skills.findIndex((s) => s.name === entry.name);
-          const descriptor: SkillDescriptor = {
-            name: entry.name,
-            path: join(wsSkillsDir, entry.name),
-            source: "workspace",
-          };
-          if (idx >= 0) {
-            skills[idx] = descriptor;
-          } else {
-            skills.push(descriptor);
-          }
-        }
-      }
-    } catch {
-      log.warn("Failed to read workspace skills directory");
-    }
-  }
-
-  log.info("Skills discovered", { count: skills.length });
-  return skills;
+  log.info("Skills discovered", { count: skills.size });
+  return [...skills.values()];
 }
 
 /** Discover extensions from system and workspace directories. */
@@ -690,8 +800,11 @@ export function saveSkillApiConfig(skillName: string, entry: SkillApiConfigEntry
   const previousEntry = previous && typeof previous === "object" && !Array.isArray(previous)
     ? previous
     : {};
-  Object.defineProperty(existing, skillName, {
-    value: { ...previousEntry, ...entry },
+  const updated = { ...previousEntry, ...entry };
+  if (updated.isLongTaskSpecific === false) delete updated.isLongTaskSpecific;
+  if (Object.keys(updated).length === 0) delete existing[skillName];
+  else Object.defineProperty(existing, skillName, {
+    value: updated,
     enumerable: true,
     configurable: true,
     writable: true,

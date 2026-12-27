@@ -33,3 +33,43 @@ it("returns execution permission failures without retrying in another shell", as
   expect(await pending).toMatchObject({ content: [{ text: expect.stringContaining("Command failed: EACCES") }] });
   expect(spawn).toHaveBeenCalledOnce();
 });
+
+it("does not start a shell for an already aborted operation", async () => {
+  const controller = new AbortController(); controller.abort();
+  const result = await createBashTool(runtime).execute("aborted", { command: "fixture" }, controller.signal);
+  expect(spawn).not.toHaveBeenCalled();
+  expect(result).toMatchObject({ details: { error: expect.stringContaining("aborted") } });
+});
+
+it.each([-1, 0.5, Infinity, 2147483648])("rejects invalid timeout %s before spawning", async timeout => {
+  const result = await createBashTool(runtime).execute("timeout", { command: "fixture", timeout });
+  expect(spawn).not.toHaveBeenCalled();
+  expect(result).toMatchObject({ details: { error: expect.stringContaining("timeout must be") } });
+});
+
+it("removes cancellation listeners after ordinary completion", async () => {
+  const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), kill: vi.fn() });
+  vi.mocked(spawn).mockReturnValueOnce(child as unknown as ReturnType<typeof spawn>);
+  const controller = new AbortController();
+  const pending = createBashTool(runtime).execute("complete", { command: "fixture" }, controller.signal);
+  child.emit("close", 0);
+  await pending;
+  controller.abort();
+  expect(child.kill).not.toHaveBeenCalled();
+});
+
+
+it("terminates once when timeout and abort overlap before shell close", async () => {
+  vi.useFakeTimers();
+  const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), kill: vi.fn() });
+  vi.mocked(spawn).mockReturnValueOnce(child as unknown as ReturnType<typeof spawn>);
+  const controller = new AbortController();
+  try {
+    const pending = createBashTool(runtime).execute("overlap", { command: "fixture", timeout: 20 }, controller.signal);
+    await vi.advanceTimersByTimeAsync(20);
+    controller.abort();
+    expect(child.kill).toHaveBeenCalledTimes(1);
+    child.emit("close", null);
+    await pending;
+  } finally { vi.useRealTimers(); }
+});

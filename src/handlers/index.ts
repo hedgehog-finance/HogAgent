@@ -28,6 +28,7 @@ import type { LlmAuth } from "../llm-auth.ts";
 import type { RuntimeContextManager } from "../runtime-context.ts";
 import type { AgentToolRegistry } from "../tool-registry.ts";
 import { createMcpHandlers } from "./mcp-handlers.ts";
+import { createAutomationHandlers } from './automation-handlers.ts';
 
 /**
  * Create the RPC handler context by wiring together all handler groups.
@@ -101,6 +102,7 @@ export function createRpcHandlerContext(
     ...modelHandlers,
     ...skillHandlers,
     ...mcpHandlers,
+    ...createAutomationHandlers(),
   };
 
   return { context, state, compactionManager };

@@ -87,7 +87,16 @@ export function artifactStatePath(root: string, ...parts: string[]): string {
   return path;
 }
 
+/** File names use 80 bits; persisted identities and integrity checks keep the full SHA-256. */
+export function shortHashFileStem(sha256: string): string {
+  if (!/^[a-f0-9]{64}$/.test(sha256)) throw new Error('Invalid SHA-256 filename identity');
+  return sha256.slice(0, 20);
+}
+
 function originNoteName(path: string, sha256: string): string {
+  return `${shortHashFileStem(createHash('sha256').update(JSON.stringify([path, sha256])).digest('hex'))}.json`;
+}
+function legacyOriginNoteName(path: string, sha256: string): string {
   return `${createHash('sha256').update(path).digest('hex')}.${sha256}.json`;
 }
 
@@ -102,6 +111,10 @@ export function writeFileOrigin(root: string, file: string, origin: FileOrigin):
   if (!facts.sha256) throw new Error('Origin content exceeds the supported fingerprint size');
   const target = artifactStatePath(canonicalRoot, 'artifact-origins', originNoteName(path, facts.sha256));
   mkdirSync(dirname(target), { recursive: true });
+  if (existsSync(target)) {
+    const saved = readJson(target) as Record<string, unknown> | undefined;
+    if (saved?.path !== path || saved.sha256 !== facts.sha256) throw new Error('Origin filename collision or damaged identity; preserve the existing note');
+  }
   const temp = `${target}.${randomUUID()}.tmp`;
   writeFileSync(temp, JSON.stringify({ schema_version: '1.0', path, sha256: facts.sha256, origin: sanitizeFileOrigin(origin) }) + '\n', { flag: 'wx' });
   renameSync(temp, target);
@@ -112,10 +125,12 @@ export function readFileOrigin(root: string, path: string, facts: Pick<FileFinge
   previous?: { size: number; modified_at: string; sha256?: string; origin?: FileOrigin }): FileOrigin | undefined {
   try {
     if (facts.sha256) {
-      const note = readJson(artifactStatePath(root, 'artifact-origins', originNoteName(path, facts.sha256))) as Record<string, unknown> | undefined;
-      if (note?.schema_version === '1.0' && note.path === path && note.sha256 === facts.sha256) {
-        const origin = sanitizeFileOrigin(note.origin);
-        if (origin) return origin;
+      for (const name of [originNoteName(path, facts.sha256), legacyOriginNoteName(path, facts.sha256)]) {
+        const note = readJson(artifactStatePath(root, 'artifact-origins', name)) as Record<string, unknown> | undefined;
+        if (note?.schema_version === '1.0' && note.path === path && note.sha256 === facts.sha256) {
+          const origin = sanitizeFileOrigin(note.origin);
+          if (origin) return origin;
+        }
       }
     }
     // Once indexed, keep only the previous entry's still-valid origin. Re-reading

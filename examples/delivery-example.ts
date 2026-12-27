@@ -157,7 +157,7 @@ async function main(): Promise<void> {
   await demoDeliveryTask(
     client,
     "Task 1: write — write and deliver report",
-    "请用 write 工具在当前任务目录写一份简短的 A股市场周报摘要（约200字），命名 final-output-report.md，然后用 deliver_files 交付。",
+    "请用 write 工具在当前任务目录写一份示例项目周报（约200字），命名 final-output-report.md，然后用 deliver_files 交付。",
   );
 
   await sleep(500);
@@ -166,7 +166,7 @@ async function main(): Promise<void> {
   await demoDeliveryTask(
     client,
     "Task 2: deliver_files — batch deliver files",
-    "请先用 write 在当前任务目录下生成两个文件：final-output-summary.txt（内容为'市场总结'）和 final-output-data.csv（内容为'日期,涨跌幅\\n2024-01-01,0.5%'），然后用 deliver_files 工具一次性交付这两个文件。",
+    "请先用 write 在当前任务目录下生成两个文件：final-output-summary.txt（内容为'项目进展'）和 final-output-data.csv（内容为'日期,完成任务数\\n2024-01-01,12'），然后用 deliver_files 工具一次性交付这两个文件。",
   );
 
   await sleep(500);

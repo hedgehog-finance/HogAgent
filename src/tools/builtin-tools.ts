@@ -10,6 +10,7 @@
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from "node:fs";
 import { readFile, writeFile, mkdir, access } from "node:fs/promises";
 import { spawn } from "node:child_process";
+import { terminateProcessTree } from "../utils/process-tree.ts";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { Type, type Static } from "@sinclair/typebox";
 import type { AgentTool, AgentToolResult } from "../vendor/agent/types.ts";
@@ -278,7 +279,7 @@ const BashParams = Type.Object({
   command: Type.String({
     description: "Single-line shell command. Use named arguments for safe flat scalars; use a unique UTF-8 tmp-*.json parameter file for complex values. Never inline nested JSON.",
   }),
-  timeout: Type.Optional(Type.Number({ description: "Timeout in milliseconds (default: 30000)" })),
+  timeout: Type.Optional(Type.Integer({ minimum: 0, maximum: 2147483647, description: "Timeout in milliseconds (default: 30000; 0 disables the timeout)" })),
 });
 
 function getBashDescription(runtime: BashRuntime): string {
@@ -316,15 +317,30 @@ export function createBashTool(runtime: BashRuntime, getTaskDir?: () => string):
     execute: async (_id, rawParams, signal?: AbortSignal) => {
       const params = rawParams as Static<typeof BashParams>;
       const timeout = params.timeout ?? 30000;
+      if (signal?.aborted) return errorResult("Command aborted before execution");
+      if (!Number.isInteger(timeout) || timeout < 0 || timeout > 2147483647) return errorResult("timeout must be an integer between 0 and 2147483647 milliseconds");
 
       return new Promise<AgentToolResult<unknown>>((resolve) => {
         const candidates = runtime.shells;
         let currentChild: ReturnType<typeof spawn> | undefined;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let stopped = false;
+        const stop = () => {
+          if (stopped) return;
+          stopped = true;
+          if (currentChild) terminateProcessTree(currentChild);
+        };
+        const finish = (result: AgentToolResult<unknown>) => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", stop);
+          resolve(result);
+        };
 
         const runCandidate = (index: number): void => {
+          if (signal?.aborted || stopped) { finish(errorResult("Command aborted before execution")); return; }
           const candidate = candidates[index];
           if (!candidate) {
-            resolve(errorResult(`Command failed: no shell found (${candidates.join(", ")})`));
+            finish(errorResult(`Command failed: no shell found (${candidates.join(", ")})`));
             return;
           }
 
@@ -334,13 +350,20 @@ export function createBashTool(runtime: BashRuntime, getTaskDir?: () => string):
           let stdoutOverflow = false;
           let stderrOverflow = false;
 
-          const spawnSpec = runtime.buildSpawn(candidate, params.command);
-          const child = spawn(spawnSpec.command, spawnSpec.args, {
-            cwd: spawnSpec.cwd,
-            env: spawnSpec.env,
-            timeout,
-            windowsHide: true,
-          });
+          let child: ReturnType<typeof spawn>;
+          try {
+            const spawnSpec = runtime.buildSpawn(candidate, params.command);
+            child = spawn(spawnSpec.command, spawnSpec.args, {
+              cwd: spawnSpec.cwd,
+              env: spawnSpec.env,
+              detached: process.platform !== "win32",
+              stdio: ["ignore", "pipe", "pipe"],
+              windowsHide: true,
+            });
+          } catch (error) {
+            finish(errorResult(`Command failed: ${error instanceof Error ? error.message : String(error)}`));
+            return;
+          }
           currentChild = child;
 
           child.stdout?.setEncoding("utf8");
@@ -393,7 +416,8 @@ export function createBashTool(runtime: BashRuntime, getTaskDir?: () => string):
               parts.push(`[stderr]\n${stderrTrunc.content}${stderrTrunc.truncated ? "\n[stderr truncated]" : ""}`);
             }
             if (code !== 0) parts.push(`[exit code: ${code}]`);
-            resolve(textResult(parts.join("\n") || "(no output)"));
+            if (stopped) parts.push(signal?.aborted ? "[command aborted]" : "[command timed out]");
+            finish(textResult(parts.join("\n") || "(no output)"));
           });
 
           child.on("error", (err: NodeJS.ErrnoException) => {
@@ -403,14 +427,12 @@ export function createBashTool(runtime: BashRuntime, getTaskDir?: () => string):
               runCandidate(index + 1);
               return;
             }
-            resolve(errorResult(`Command failed: ${err.message}`));
+            finish(errorResult(`Command failed: ${err.message}`));
           });
         };
 
-        if (signal) {
-          signal.addEventListener("abort", () => currentChild?.kill(), { once: true });
-        }
-
+        signal?.addEventListener("abort", stop, { once: true });
+        if (timeout > 0) timer = setTimeout(stop, timeout);
         runCandidate(0);
       });
     },

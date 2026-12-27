@@ -1,3 +1,4 @@
+import { readSearchConfiguration, readSearchSettingsFile, saveSearchProvider } from '../search-settings.ts';
 import { readMediaAttachment, type MediaAttachment } from "../media/media-input.ts";
 import { createHash } from "node:crypto";
 import { fingerprintFile } from "../artifacts/artifact-file-facts.ts";
@@ -20,7 +21,8 @@ import { fileURLToPath } from "node:url";
 import { StringDecoder } from "node:string_decoder";
 import { randomUUID } from "node:crypto";
 import { validateSkillName } from "../utils/skill-name.ts";
-import { getProjectRoot, getSystemDir, isConversationMode, loadSkillApiConfig, saveSkillApiConfig, loadPersistedLlmSettings, getSystemConfigSnapshot, getSessionsDir } from "../config.ts";
+import { loadSkillsFromDirs, parseSkillFrontmatter } from "../skill-loader.ts";
+import { discoverSkills, getProjectRoot, getSystemDir, isConversationMode, loadSkillApiConfig, saveSkillApiConfig, loadPersistedLlmSettings, resolveModelPreference, getSystemConfigSnapshot, getSessionsDir } from "../config.ts";
 import { installSkillDirectory } from "../utils/skill-installation.ts";
 import { extractZipSync } from "../utils/zip.ts";
 import {
@@ -38,6 +40,10 @@ import { resolveGitBinary, getGitEnv, clearGitBinaryCache } from "../utils/git-b
 import { getRuntimeContextCapability } from "../runtime-context.ts";
 import { extractBearerToken, loadWebJwtService, type WebJwtService } from "./auth.ts";
 import { WebSocketServer, type WebSocket } from "ws";
+import { executeConfigurationRequest } from "../configuration-service.ts";
+import { getAutomationSettings } from "../automation/config.ts";
+import { getAutomationInstallationStatus } from "../automation/installer.ts";
+import { WebAutomationSessionStore } from "../automation/web-sessions.ts";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -71,92 +77,23 @@ function decodeApiPathSegment(value: string, res: ServerResponse): string | null
 
 // ─── Helpers: Search Settings ─────────────────────────────────────────────────
 
-/** Resolve search_settings.json path at runtime so HOGAGENT_USER_DIR takes effect. */
-function getSearchSettingsPath(): string {
-  return join(getSystemDir(), "search_settings.json");
-}
-
 /** Read search settings from ~/.hogagent/search_settings.json */
 async function loadSearchSettingsFile(): Promise<Record<string, unknown>> {
-  try {
-    const settingsPath = getSearchSettingsPath();
-    if (existsSync(settingsPath)) {
-      const content = await readFile(settingsPath, "utf-8");
-      return JSON.parse(content);
-    }
-  } catch { /* ignore */ }
-  return {};
+  return readSearchSettingsFile();
 }
 
-/** Write search settings to ~/.hogagent/search_settings.json */
-async function saveSearchSettingsFile(settings: Record<string, unknown>): Promise<void> {
-  await mkdir(getSystemDir(), { recursive: true });
-  await writeFile(getSearchSettingsPath(), JSON.stringify(settings, null, 2), "utf-8");
-}
 
-/** Search provider → environment variable mapping */
-const SEARCH_PROVIDER_ENV_MAP: Record<string, Array<{ field: string; envVar: string }>> = {
-  brave:      [{ field: "api_key", envVar: "HOGAGENT_SEARCH_API_KEY" }],
-  you:        [{ field: "api_key", envVar: "HOGAGENT_SEARCH_API_KEY" }],
-  tavily:     [{ field: "api_key", envVar: "HOGAGENT_SEARCH_API_KEY" }],
-  serpapi:    [{ field: "api_key", envVar: "HOGAGENT_SEARCH_API_KEY" }],
-  bing:       [{ field: "api_key", envVar: "HOGAGENT_SEARCH_API_KEY" }],
-  google:     [
-    { field: "api_key", envVar: "HOGAGENT_SEARCH_API_KEY" },
-    { field: "cx", envVar: "HOGAGENT_SEARCH_CX" },
-  ],
-  custom:     [
-    { field: "api_key", envVar: "HOGAGENT_SEARCH_API_KEY" },
-    { field: "endpoint", envVar: "HOGAGENT_SEARCH_ENDPOINT" },
-  ],
-  bocha:      [
-    { field: "api_key", envVar: "HOGAGENT_BOCHA_API_KEY" },
-    { field: "endpoint", envVar: "HOGAGENT_BOCHA_ENDPOINT" },
-    { field: "freshness", envVar: "HOGAGENT_BOCHA_FRESHNESS" },
-    { field: "categories", envVar: "HOGAGENT_BOCHA_CATEGORIES" },
-  ],
-  metaso:     [
-    { field: "api_key", envVar: "HOGAGENT_METASO_API_KEY" },
-    { field: "mode", envVar: "HOGAGENT_METASO_MODE" },
-    { field: "range", envVar: "HOGAGENT_METASO_RANGE" },
-    { field: "endpoint", envVar: "HOGAGENT_METASO_ENDPOINT" },
-  ],
-  zhipu:      [
-    { field: "api_key", envVar: "HOGAGENT_ZHIPU_API_KEY" },
-    { field: "model", envVar: "HOGAGENT_ZHIPU_MODEL" },
-    { field: "base_url", envVar: "HOGAGENT_ZHIPU_BASE_URL" },
-  ],
-  volcengine: [
-    { field: "api_key", envVar: "HOGAGENT_VOLCENGINE_API_KEY" },
-    { field: "model", envVar: "HOGAGENT_VOLCENGINE_MODEL" },
-    { field: "endpoint", envVar: "HOGAGENT_VOLCENGINE_ENDPOINT" },
-  ],
-};
 
 // ─── Helpers: Persisted Settings & Skill Discovery ─────────────────────────────
 
 /** Read persisted LLM settings via config.ts (single source: <userDir>/llm-settings.json). */
 function loadPersistedSettings(): Record<string, unknown> {
-  return loadPersistedLlmSettings(true) as unknown as Record<string, unknown>;
+  return { ...resolveModelPreference(loadPersistedLlmSettings(true)) };
 }
 
-/** Discover skill names from <project>/skills/ and <workspace>/skills/ */
+/** Match the RPC ready event, including the declared name and development policy. */
 function discoverSkillsSimple(workspace: string): string[] {
-  const skillNames: string[] = [];
-  const dirs = [join(getProjectRoot(), "skills"), join(workspace, ".hogagent", "skills")];
-  for (const dir of dirs) {
-    try {
-      if (existsSync(dir)) {
-        const entries = readdirSync(dir, { withFileTypes: true });
-        for (const entry of entries) {
-          if (entry.isDirectory() && !skillNames.includes(entry.name)) {
-            skillNames.push(entry.name);
-          }
-        }
-      }
-    } catch { /* ignore */ }
-  }
-  return skillNames;
+  return loadSkillsFromDirs(workspace).map(skill => skill.name);
 }
 
 interface SkillDetail {
@@ -166,111 +103,26 @@ interface SkillDetail {
   scope: "system" | "user";
 }
 
-/** Parse YAML frontmatter from SKILL.md content (handles multi-line `>` folded syntax). */
-function parseSkillFrontmatterFields(content: string): Record<string, string> {
-  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
-  if (!match) return {};
-
-  const lines = match[1]!.split(/\r?\n/);
-  const result: Record<string, string> = {};
-  let currentKey = "";
-
-  for (const line of lines) {
-    // Continuation line (indented, belongs to previous key)
-    if (currentKey && /^\s+/.test(line)) {
-      result[currentKey] = (result[currentKey] ?? "") + " " + line.trim();
-      continue;
-    }
-    // New key-value pair
-    const kv = line.match(/^(\w[\w-]*):\s*(.*)$/);
-    if (!kv) continue;
-    currentKey = kv[1]!;
-    const rawValue = kv[2]!.trim();
-    // `>` or `|` folded scalar: value continues on next indented lines
-    if (rawValue === ">" || rawValue === "|") {
-      result[currentKey] = "";
-      continue;
-    }
-    result[currentKey] = rawValue;
-  }
-  return result;
-}
-
-/** Extract multi-line description from SKILL.md frontmatter, truncated to 100 chars. */
-function extractSkillDescription(skillDir: string): string {
-  try {
-    const mdPath = join(skillDir, "SKILL.md");
-    if (existsSync(mdPath)) {
-      const content = readFileSync(mdPath, "utf-8");
-      const fm = parseSkillFrontmatterFields(content);
-      if (fm.description) {
-        const desc = fm.description.trim();
-        return desc.length > 100 ? desc.slice(0, 100) + "…" : desc;
-      }
-      // Fallback: first non-frontmatter paragraph
-      const lines = content.split("\n");
-      let pastFrontmatter = false;
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (trimmed === "---") { pastFrontmatter = !pastFrontmatter; continue; }
-        if (!pastFrontmatter) continue;
-        if (trimmed && !trimmed.startsWith("#")) {
-          return trimmed.slice(0, 100);
-        }
-      }
-    }
-  } catch { /* ignore */ }
-  return "";
-}
-
-/** Extract version from SKILL.md frontmatter, falling back to version.json / package.json. */
-function extractSkillVersion(skillDir: string): string {
-  try {
-    const mdPath = join(skillDir, "SKILL.md");
-    if (existsSync(mdPath)) {
-      const content = readFileSync(mdPath, "utf-8");
-      const fm = parseSkillFrontmatterFields(content);
-      if (fm.version) return fm.version.trim();
-    }
-    for (const file of ["version.json", "package.json"]) {
-      const path = join(skillDir, file);
-      if (existsSync(path)) {
-        const data = JSON.parse(readFileSync(path, "utf-8"));
-        if (data.version) return data.version;
-      }
-    }
-  } catch { /* ignore */ }
-  return "";
-}
-
-/** Discover skills with full details (name, description, version, scope). */
+/** Management and deletion address the directory, even if its declared name differs. */
 function discoverSkillsDetailed(workspace: string): SkillDetail[] {
-  const skills: SkillDetail[] = [];
-  const seen = new Set<string>();
-  const sources: Array<{ dir: string; scope: "system" | "user" }> = [
-    { dir: join(getProjectRoot(), "skills"), scope: "system" },
-    { dir: join(workspace, ".hogagent", "skills"), scope: "user" },
-  ];
-  for (const { dir, scope } of sources) {
+  return discoverSkills(workspace).map(({ name, path, source }) => {
+    let description = "";
+    let version = "";
     try {
-      if (existsSync(dir)) {
-        const entries = readdirSync(dir, { withFileTypes: true });
-        for (const entry of entries) {
-          if (entry.isDirectory() && !seen.has(entry.name)) {
-            seen.add(entry.name);
-            const skillDir = join(dir, entry.name);
-            skills.push({
-              name: entry.name,
-              description: extractSkillDescription(skillDir),
-              version: extractSkillVersion(skillDir),
-              scope,
-            });
-          }
-        }
+      const content = readFileSync(join(path, "SKILL.md"), "utf-8");
+      const metadata = parseSkillFrontmatter(content);
+      const text = metadata?.description || (metadata?.body ?? content).split(/\r?\n/).map(line => line.trim())
+        .find(line => line && !line.startsWith("#")) || "";
+      description = text.length > 100 ? text.slice(0, 100) + "…" : text;
+      version = metadata?.version || "";
+      for (const file of ["version.json", "package.json"]) {
+        if (version) break;
+        const fallback = join(path, file);
+        if (existsSync(fallback)) version = JSON.parse(readFileSync(fallback, "utf-8")).version || "";
       }
-    } catch { /* ignore */ }
-  }
-  return skills;
+    } catch { /* Keep damaged Skills visible for removal. */ }
+    return { name, description, version, scope: source === "workspace" ? "user" : "system" };
+  });
 }
 
 /** Discover extensions with scope from system and workspace directories. */
@@ -312,6 +164,12 @@ interface ServerMessage {
 }
 
 interface Session {
+  automationActive?: boolean;
+  automationRecovery?: boolean;
+  automationRestartCount?: number;
+  automationStopped?: boolean;
+  stopping?: boolean;
+  automation?: Record<string, unknown>;
   /** Reject commands and cross-socket reconnects while replacing this process. */
   transitioning?: boolean;
   id: string;
@@ -633,9 +491,14 @@ async function handleDownload(req: IncomingMessage, res: ServerResponse, workspa
 // ─── Search Settings API ──────────────────────────────────────────────────────
 
 async function handleGetSearchSettings(_req: IncomingMessage, res: ServerResponse): Promise<void> {
-  const settings = await loadSearchSettingsFile();
-  res.writeHead(200, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ settings }));
+  try {
+    const settings = await loadSearchSettingsFile();
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ settings, search: readSearchConfiguration() }));
+  } catch {
+    res.writeHead(500, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: 'Cannot read search settings' }));
+  }
 }
 
 async function handlePostSearchSettings(
@@ -655,41 +518,9 @@ async function handlePostSearchSettings(
       return;
     }
 
-    // Read existing config (preserve other providers' settings)
-    const existing = await loadSearchSettingsFile();
-    const providers = (existing.providers as Record<string, Record<string, unknown>>) || {};
-
-    // Update current provider's config
-    providers[provider] = { ...providers[provider], ...fields };
-    // Clean up empty values
-    for (const [k, v] of Object.entries(providers[provider])) {
-      if (v === "" || v === undefined) delete providers[provider][k];
-    }
-
-    const settings: Record<string, unknown> = {
-      ...existing,
-      provider,
-      active_provider: provider,
-      providers,
-    };
-    // Sync top-level api_key if the provider uses a generic key
-    if (fields.api_key) {
-      settings.api_key = fields.api_key;
-    }
-
-    // Write JSON file
-    await saveSearchSettingsFile(settings);
-
-    // Update process.env (ensures newly spawned children inherit)
-    process.env["HOGAGENT_SEARCH_PROVIDER"] = provider;
-    const envMap = SEARCH_PROVIDER_ENV_MAP[provider];
-    if (envMap) {
-      for (const { field, envVar } of envMap) {
-        if (fields[field]) {
-          process.env[envVar] = fields[field];
-        }
-      }
-    }
+    // Use the same HogAgent-owned writer as remote terminal settings.
+    saveSearchProvider(provider, fields);
+    const settings = readSearchSettingsFile();
 
     // Notify all active child processes to clear search cache
     for (const session of sessions.values()) {
@@ -699,7 +530,7 @@ async function handlePostSearchSettings(
     }
 
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: true, settings }));
+    res.end(JSON.stringify({ ok: true, settings, search: readSearchConfiguration() }));
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     res.writeHead(500, { "Content-Type": "application/json" });
@@ -724,13 +555,7 @@ async function handlePostActiveProvider(
       return;
     }
 
-    const existing = await loadSearchSettingsFile();
-    existing.active_provider = active_provider;
-    existing.provider = active_provider;
-    await saveSearchSettingsFile(existing);
-
-    // Update process.env
-    process.env["HOGAGENT_SEARCH_PROVIDER"] = active_provider;
+    saveSearchProvider(active_provider, {});
 
     // Notify active child processes to clear search cache
     for (const session of sessions.values()) {
@@ -847,11 +672,26 @@ async function handleGetSkills(req: IncomingMessage, res: ServerResponse): Promi
   }
 }
 
+/** Queue the existing FIFO reload for affected Web children only. System changes are shared. */
+function notifySkillReload(sessions: Map<string, Session>, workspace?: string): void {
+  const reloadLine = JSON.stringify({ type: "reload_config" }) + "\n";
+  for (const session of sessions.values()) {
+    if (workspace && session.workspace !== workspace) continue;
+    if (!session.child?.stdin?.writable) continue;
+    try {
+      session.child.stdin.write(reloadLine);
+    } catch (error) {
+      console.warn(`[skills] Failed to notify Web session ${session.id}`, String(error));
+    }
+  }
+}
+
 /** DELETE /api/skills/:name?user=xxx&scope=system|user — delete a skill */
 async function handleDeleteSkill(
   req: IncomingMessage,
   res: ServerResponse,
   skillName: string,
+  sessions: Map<string, Session>,
 ): Promise<void> {
   try {
     // Bug 18 fix: Validate skillName to prevent path traversal attacks
@@ -877,6 +717,7 @@ async function handleDeleteSkill(
       return;
     }
     rmSync(targetDir, { recursive: true, force: true });
+    notifySkillReload(sessions, scope === "system" ? undefined : workspace);
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: true, scope, deleted: skillName }));
   } catch (err) {
@@ -887,22 +728,22 @@ async function handleDeleteSkill(
 }
 
 /** POST /api/skills/install — install a skill via git clone or ZIP upload */
-async function handleInstallSkill(req: IncomingMessage, res: ServerResponse): Promise<void> {
+async function handleInstallSkill(req: IncomingMessage, res: ServerResponse, sessions: Map<string, Session>): Promise<void> {
   try {
     const contentType = req.headers["content-type"] || "";
-    let scope = "user";
-    let targetDir: string;
     const url = parseRequestUrl(req);
-    const user = sanitizeUser(url.searchParams.get("user") || "default");
+    const isGitRequest = contentType.includes("application/json");
+    const body = isGitRequest
+      ? await readJsonBody(req) as { source: string; url: string; scope?: string; user?: string; name?: string }
+      : undefined;
+    const scope = url.searchParams.get("scope") || body?.scope || "user";
+    const user = sanitizeUser(url.searchParams.get("user") || body?.user || "default");
     const workspace = resolveWorkspace(user);
+    const targetDir = getSkillsTargetDir(workspace, scope);
 
-    if (contentType.includes("application/json")) {
+    if (isGitRequest) {
       // Git URL install
-      const body = (await readJsonBody(req)) as { source: string; url: string; scope?: string; name?: string };
-      scope = body.scope || "user";
-      targetDir = getSkillsTargetDir(workspace, scope);
-      await mkdir(targetDir, { recursive: true });
-      if (body.source === "git" && body.url) {
+      if (body?.source === "git" && body.url) {
         // Validate URL to prevent shell injection — only allow safe URL schemes
         const urlObj = new URL(body.url);
         if (!["http:", "https:", "git:"].includes(urlObj.protocol)) {
@@ -926,6 +767,7 @@ async function handleInstallSkill(req: IncomingMessage, res: ServerResponse): Pr
           res.end(JSON.stringify({ error: `已安装 v${result.existingVersion}，上传版本 v${result.incomingVersion} 不更新。请先升级技能版本。` }));
           return;
         }
+        notifySkillReload(sessions, scope === "system" ? undefined : workspace);
         const installedVer = result.incomingVersion;
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true, name: safeName, version: installedVer }));
@@ -943,9 +785,6 @@ async function handleInstallSkill(req: IncomingMessage, res: ServerResponse): Pr
       res.end(JSON.stringify({ error: "No file found in upload" }));
       return;
     }
-    // Extract scope from URL params or default to user
-    scope = url.searchParams.get("scope") || "user";
-    targetDir = getSkillsTargetDir(workspace, scope);
     const safeSkillName = multipartResult.filename.replace(/\.zip$/i, "").replace(/[^\w.\-]/g, "_");
     if (!validateSkillName(safeSkillName)) {
       res.writeHead(400, { "Content-Type": "application/json" });
@@ -968,6 +807,7 @@ async function handleInstallSkill(req: IncomingMessage, res: ServerResponse): Pr
       res.end(JSON.stringify({ error: `已安装 v${result.existingVersion}，上传版本 v${result.incomingVersion} 不更新。请先升级技能版本。` }));
       return;
     }
+    notifySkillReload(sessions, scope === "system" ? undefined : workspace);
     const installedVer = result.incomingVersion;
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: true, name: safeSkillName, version: installedVer }));
@@ -1015,17 +855,7 @@ async function handleSaveSkillConfig(
       return;
     }
     saveSkillApiConfig(skillName, config);
-    // The skill config is global to this WebUI server. Reuse the existing FIFO
-    // reload_config command so every managed child observes it at its next safe boundary.
-    const reloadLine = JSON.stringify({ type: "reload_config" }) + "\n";
-    for (const session of sessions.values()) {
-      if (!session.child?.stdin?.writable) continue;
-      try {
-        session.child.stdin.write(reloadLine);
-      } catch (error) {
-        console.warn(`[skills] Failed to notify Web session ${session.id}`, String(error));
-      }
-    }
+    notifySkillReload(sessions);
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: true }));
   } catch (err) {
@@ -1102,6 +932,7 @@ async function handleGetTools(
 
 function spawnHogAgent(
   sessionId: string,
+  connectionId: string,
   user: string,
   workspace: string,
   hogagentPath: string,
@@ -1115,7 +946,7 @@ function spawnHogAgent(
   const child = spawn(process.execPath, [hogagentPath, "--mode", "rpc", "--session", sessionId, "--user", user, "--workspace", workspace], {
     stdio: ["pipe", "pipe", "pipe"],
     cwd: workspace,
-    env: cleanEnv,
+    env: { ...cleanEnv, HOGAGENT_WEB_CONNECTION_ID: connectionId, HOGAGENT_WEB_USER: user },
   });
 
   return child;
@@ -1134,10 +965,20 @@ function forwardLineToClient(session: Session, line: string): void {
   try {
     const event = JSON.parse(trimmed) as Record<string, unknown>;
     const eventSessionId = typeof event.session_id === "string" ? event.session_id : undefined;
+    const automationStore = new WebAutomationSessionStore();
+    if (event.type === "automation_action" && !session.stopping && !session.transitioning && !session.automationStopped
+      && (!eventSessionId || eventSessionId === session.activeSessionId)) {
+      automationStore.put({ connectionId: session.id, sessionId: session.activeSessionId, user: session.user,
+        workspace: session.workspace, mode: session.activeMode === "long_task" ? "long_task" : "standard", updatedAt: new Date().toISOString() });
+      session.automationActive = automationStore.list().some(item => item.connectionId === session.id && item.sessionId === session.activeSessionId);
+    }
+    const capabilities = event.capabilities as Record<string, unknown> | undefined;
+    if (event.automation && typeof event.automation === "object") session.automation = event.automation as Record<string, unknown>;
+    else if (capabilities?.automation && typeof capabilities.automation === "object") session.automation = capabilities.automation as Record<string, unknown>;
     if ((event.type === "ready" || event.type === "state" || event.type === "agent_start") && eventSessionId) {
       session.activeSessionId = eventSessionId;
     }
-    const updatesActiveMode = event.type === "ready" || event.type === "state"
+    const updatesActiveMode = (event.type === "ready" && !session.automationRecovery) || event.type === "state"
       || (event.type === "session_switched" && eventSessionId && eventSessionId === session.pendingActiveSessionId);
     if (updatesActiveMode
       && (typeof event.mode === "string" || event.mode === null)) {
@@ -1148,11 +989,21 @@ function forwardLineToClient(session: Session, line: string): void {
       session.orchestrating = true;
       session.busy = true;
     }
-    if (event.type === "orchestration_completed") session.orchestrating = false;
+    if (event.type === "orchestration_completed" || event.type === "agent_end" && event.reason === "waiting_for_user") session.orchestrating = false;
     if (event.type === "agent_end" && !session.orchestrating) session.busy = false;
     if (event.type === "aborted" || event.type === "abort_completed") {
       session.busy = false;
       session.orchestrating = false;
+    }
+    if ((!eventSessionId || eventSessionId === session.activeSessionId) && ((event.type === "agent_end" && !session.orchestrating) || event.type === "orchestration_completed"
+      || event.type === "aborted" || event.type === "abort_completed")) {
+      session.automationActive = false;
+      automationStore.remove(session.id);
+    }
+    if (event.type === "ready" && session.automationRecovery && !session.automationStopped && !session.stopping && getAutomationSettings().enabled) {
+      session.automationRecovery = false;
+      session.child?.stdin?.write(JSON.stringify({ type: "prompt", mode: session.activeMode || "standard",
+        text: "Recover the interrupted computer task from this session. First inspect the current desktop/browser and reconcile the recorded action using fresh read-only observations. Never replay an uncertain action or payment. Continue the original authorized goal only after reconciling its result." }) + "\n");
     }
     if (event.type === "session_switched" && eventSessionId && eventSessionId === session.pendingActiveSessionId) {
       session.activeSessionId = eventSessionId;
@@ -1249,7 +1100,11 @@ function createSession(
 function spawnChildForSession(session: Session): void {
   if (session.child) return;  // Already spawned
 
-  const child = spawnHogAgent(session.id, session.user, session.workspace, session.hogagentPath);
+  // A restarted process cannot continue its predecessor's partial JSON/UTF-8.
+  session.lineBuffer = "";
+  session.stdoutDecoder = new StringDecoder("utf8");
+  session.stderrBuffer = "";
+  const child = spawnHogAgent(session.activeSessionId, session.id, session.user, session.workspace, session.hogagentPath);
   session.child = child;
 
   child.stdout?.on("data", (chunk: Buffer) => {
@@ -1276,6 +1131,14 @@ function spawnChildForSession(session: Session): void {
   });
 
   child.on("exit", (code, signal) => {
+    if (session.child === child) session.child = null;
+    // The child journals admission before dispatching a write. A crash can
+    // happen before its stdout notification reaches this parent.
+    if (!session.stopping && !session.automationStopped) {
+      const admitted = new WebAutomationSessionStore().list().some(item => item.connectionId === session.id
+        && item.sessionId === session.activeSessionId && item.user === session.user && item.workspace === session.workspace);
+      session.automationActive = admitted;
+    }
     sendToClient(session, {
       type: "connection_status",
       status: "disconnected",
@@ -1292,10 +1155,21 @@ function spawnChildForSession(session: Session): void {
         event: { type: "error", error: errorMsg },
       });
     }
+    if (session.automationActive && !session.stopping && getAutomationSettings().enabled && (session.automationRestartCount ?? 0) < 3) {
+      const count = (session.automationRestartCount ?? 0) + 1;
+      session.automationRestartCount = count;
+      const timer = setTimeout(() => {
+        if (session.stopping || session.automationStopped || !session.automationActive || session.child || !getAutomationSettings().enabled) return;
+        session.automationRecovery = true;
+        spawnChildForSession(session);
+      }, Math.min(15_000, count * 3_000));
+      timer.unref();
+    }
   });
 }
 
 function killSession(session: Session): void {
+  session.stopping = true;
   // Cancel any pending disconnect-grace timer
   if (session.disconnectTimer) {
     clearTimeout(session.disconnectTimer);
@@ -1340,6 +1214,10 @@ function scheduleDisconnectKill(session: Session, sessions: Map<string, Session>
   console.log(`[ws] Client disconnected, keeping session ${session.id} alive for ${DISCONNECT_GRACE_MS / 1000}s grace period`);
   session.disconnectTimer = setTimeout(() => {
     session.disconnectTimer = null;
+    if (session.automationActive || session.busy || session.orchestrating) {
+      scheduleDisconnectKill(session, sessions);
+      return;
+    }
     console.log(`[ws] Grace period expired for session ${session.id}, killing child`);
     killSession(session);
     sessions.delete(session.id);
@@ -1391,6 +1269,7 @@ function setupWebSocket(
         _web_busy: session.busy,
         _serverInit: true,
         capabilities: {
+          automation: getAutomationInstallationStatus(),
           systemConfig: getSystemConfigSnapshot(),
           extensions: [],
           builtin_tools: [],
@@ -1463,6 +1342,13 @@ function setupWebSocket(
           sendToClient(session, { type: "error", error: "Requested session is switching; reconnect after it finishes" });
           return;
         }
+        // A reconnect during the crash-recovery delay still owns the original
+        // business Session. Do not replace it with an unrelated empty chat.
+        if (oldSession && !oldSession.child && oldSession.automationActive && !oldSession.stopping
+          && !oldSession.automationStopped && getAutomationSettings().enabled && (oldSession.automationRestartCount ?? 0) < 3) {
+          oldSession.automationRecovery = true;
+          spawnChildForSession(oldSession);
+        }
         if (oldSession?.child && !oldSession.child.killed
           && oldSession.child.exitCode === null && oldSession.child.signalCode === null) {
           if (oldSession === session) return;
@@ -1502,6 +1388,7 @@ function setupWebSocket(
               _web_connection_id: session.id,
               _web_busy: session.busy,
               capabilities: {
+                automation: session.automation ?? getAutomationInstallationStatus(),
                 systemConfig: getSystemConfigSnapshot(),
                 extensions: [],
                 builtin_tools: session.tools,
@@ -1523,6 +1410,7 @@ function setupWebSocket(
             },
           });
           console.log(`[ws] Reconnected to existing session ${session.id}`);
+          session.child?.stdin?.write(JSON.stringify({ type: "get_state" }) + "\n");
           return;
         }
         // Old session not found or child dead — kill dummy session and spawn fresh one
@@ -1542,6 +1430,10 @@ function setupWebSocket(
       }
 
       if (message.type === "new_session") {
+        session.automationStopped = true;
+        session.automationActive = false;
+        session.automationRecovery = false;
+        new WebAutomationSessionStore().remove(session.id);
         const previousSession = session;
         previousSession.transitioning = true;
         try {
@@ -1594,6 +1486,46 @@ function setupWebSocket(
 
       if (message.type === "rpc_command" && message.command) {
         const commandType = message.command.type as string;
+        // Browser JSON never supplies host trust or attribution.
+        delete message.command._automation_human;
+        delete message.command._automation_host;
+        if (["get_automation", "save_automation", "check_automation", "repair_automation", "request_automation_permissions"].includes(commandType)) {
+          const requestId = message.command.request_id;
+          try {
+            const result = await executeConfigurationRequest({ type: commandType,
+              ...(commandType === "save_automation" ? { automation: message.command.automation, userId: session.user } : {}) },
+            automation => sendToClient(session, { type: "rpc_event", event: { type: "automation_status", automation, request_id: requestId, pending: true } }));
+            sendToClient(session, { type: "rpc_event", event: { type: "automation_status", automation: result.status, config: result.automation, request_id: requestId, pending: false } });
+            if (commandType !== "get_automation") for (const item of sessions.values()) {
+              if (!getAutomationSettings().enabled) {
+                const abortAutomation = item.automationActive === true;
+                item.automationStopped = true;
+                item.automationRecovery = false;
+                item.automationActive = false;
+                new WebAutomationSessionStore().remove(item.id);
+                if (abortAutomation) item.child?.stdin?.write(JSON.stringify({ type: "abort" }) + "\n");
+              }
+              item.child?.stdin?.write(JSON.stringify({ type: "reload_config" }) + "\n");
+            }
+          } catch (error) {
+            sendToClient(session, { type: "rpc_event", event: { type: "automation_error", error: error instanceof Error ? error.message : "Automation settings failed", request_id: requestId } });
+          }
+          return;
+        }
+        if (commandType === "automation_admitted") return;
+        if (commandType === "respond_interaction") {
+          if (message.command.sessionId !== session.activeSessionId) {
+            sendToClient(session, { type: "rpc_event", event: { type: "error", command_type: commandType, error: "Payment confirmation belongs to a different Session" } });
+            return;
+          }
+          message.command._automation_human = true;
+        }
+        if (commandType === "abort" || commandType === "shutdown") {
+          session.automationStopped = true;
+          session.automationRecovery = false;
+          session.automationActive = false;
+          new WebAutomationSessionStore().remove(session.id);
+        }
 
         // Child is always spawned on connection, send command directly
         if (!session.child) {
@@ -1610,6 +1542,9 @@ function setupWebSocket(
             session.pendingActiveSessionId = message.command.session_id;
           }
           if (commandType === "prompt") {
+            if (session.automationStopped || !session.busy) new WebAutomationSessionStore().start(session.id);
+            session.automationStopped = false;
+            session.automationRestartCount = 0;
             session.busy = true;
             if (typeof message.command.text === "string" && message.command.text.trim()
               && isConversationMode(message.command.mode)) {
@@ -1675,6 +1610,24 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     : resolve(join(PROJECT_ROOT, "dist/bin/hogagent.js"));
 
   const sessions = new Map<string, Session>();
+  if (getAutomationSettings().enabled) {
+    for (const saved of new WebAutomationSessionStore().list()) {
+      // Revalidate registration; a stale index cannot select a new workspace.
+      try { if (resolveWorkspace(saved.user) !== saved.workspace) continue; }
+      catch {
+        console.warn("[automation] Skipping a recovery entry whose registered workspace is unavailable");
+        continue;
+      }
+      const offlineSocket = { readyState: 3, CLOSED: 3, CLOSING: 2, OPEN: 1, close() {}, send() {} } as unknown as WebSocket;
+      const session = createSession(offlineSocket, saved.user, saved.workspace, hogagentPath, saved.connectionId);
+      session.activeSessionId = saved.sessionId;
+      session.activeMode = saved.mode;
+      session.automationActive = true;
+      session.automationRecovery = true;
+      sessions.set(session.id, session);
+      spawnChildForSession(session);
+    }
+  }
 
   const httpServer = createServer((req, res) => {
     let url: URL;
@@ -1757,7 +1710,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     }
     // Skills install
     if (url.pathname === "/api/skills/install" && req.method === "POST") {
-      void handleInstallSkill(req, res);
+      void handleInstallSkill(req, res, sessions);
       return;
     }
     // Skill config — GET/PUT
@@ -1774,7 +1727,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     if (skillDeleteMatch && req.method === "DELETE") {
       const skillName = decodeApiPathSegment(skillDeleteMatch[1]!, res);
       if (skillName === null) return;
-      void handleDeleteSkill(req, res, skillName);
+      void handleDeleteSkill(req, res, skillName, sessions);
       return;
     }
     // Extensions API

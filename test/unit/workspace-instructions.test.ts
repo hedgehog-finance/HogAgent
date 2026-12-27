@@ -41,13 +41,13 @@ describe("standalone workspace instructions", () => {
   it("upgrades only an older managed section, preserving prefix and trailing rules byte for byte", () => {
     const prefix = "<!-- existing user preface -->\r\n";
     const suffix = "\r\n\r\n# User Rules\r\nversion: mine\r\n中文规则，保留空格。  ";
-    const old = `${prefix}<!-- hogagent:managed-agents:start -->\r\n# Old template\r\nversion: 0.10.9\r\nObsolete rule\r\n<!-- hogagent:managed-agents:end -->${suffix}`;
+    const old = `${prefix}<!-- hogagent:managed-agents:start -->\r\n# Old template\r\nversion: 1.0.1\r\n## Financial Research\r\n<!-- hogagent:managed-agents:end -->${suffix}`;
     fs.writeFileSync(path, old);
     ensureStandaloneAgents(workspace);
     const content = fs.readFileSync(path, "utf8");
     expect(content.startsWith(prefix)).toBe(true);
     expect(content.endsWith(suffix)).toBe(true);
-    expect(content).not.toContain("Obsolete rule");
+    expect(content).not.toContain("Financial Research");
     expect(content).toContain(`version: ${STANDALONE_AGENTS_VERSION}`);
     expect(fs.readdirSync(workspace)).toEqual(["AGENTS.md"]);
   });

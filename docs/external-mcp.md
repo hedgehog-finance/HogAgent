@@ -1,6 +1,22 @@
 # External MCP Client
 
-HogAgent contains an independent standard MCP Client for user-configured external services. It does not import Gateway packages, discover Gateway services, consume Gateway-specific MCP environment variables, or require an orchestrator. Gateway remains an optional external process integrator and its existing skills CLI and KB Memory paths are unchanged.
+## Managed computer automation (1.2.7)
+
+Opt-in computer automation adds host-generated `hogagent-cua` and `hogagent-playwright` entries to this same client. These reserved names cannot shadow or be shadowed by editable MCP configuration. Managed environment values and guard identity are host-only fields, rejected by the editable configuration schema. The feature uses Cua Driver 0.38.0 and Playwright MCP 0.0.84 with its exact upstream Playwright dependency; downloaded package hashes are committed in the release manifest. No runtime `latest` resolution or remote shell installer is used.
+
+Prefer Cua for the current desktop and Playwright for DOM/headless work. The managed Playwright process has a dedicated persistent Session profile: it does not inherit the current native browser's login or tab. Do not claim a cross-driver handoff without an exact process/context/target binding. Windows MCP connects to the same-account interactive daemon through its named pipe; macOS uses the signed CuaDriver.app identity. Missing OS consent or a Linux display route is reported, not bypassed.
+
+Every managed Tool call crosses the automation guard. Resuming an old `input_required` invocation or opaque asynchronous Task is refused, because additional response data cannot be checked as an observable native action. An asynchronous result is cancelled where possible and left requiring observation. Payment authorization now follows conversational rules, with no payment-flow tools or extra classification model. Ordinary configured MCP services retain their current behavior; the managed guard is not a universal payment interception mechanism.
+
+Preparation and native dispatch are separate phases. The manager dispatches only after connecting and obtaining its concurrency permit; cancellation, ownership and prepared arguments are checked there. A failure proven to precede dispatch cancels the action and releases ownership. A dispatched call with no final response retains the desktop lock until its outcome and termination can be verified.
+
+Managed writes retain the MCP connection identity used for their observation; reconnecting requires a new preparation instead of sending the old action on the replacement connection. Cua reference caches are scoped to the connection, business Session and Driver session as well as the native browser target/tab, and are cleared on disconnect/close. A new Run requires fresh recovery observations. Historical payment approvals are ignored.
+
+An interrupted dispatched action is never automatically replayed. Reconnect and Work/Task recovery must observe and reconcile the action journal first. Screenshots remain image blocks through content compression. See [computer automation](computer-automation.md) for consent, setup, model requirements, recovery and validation limits.
+
+HogAgent contains an independent standard MCP Client for user-configured external services. It does not import Gateway packages, discover Gateway services, consume Gateway-specific MCP environment variables, or require an orchestrator. Gateway remains an optional external process integrator and long-term memory and knowledge are accessed through the hog-gateway-tools Skill on General MCP; the legacy KB Memory extension is retired.
+
+An external memory provider uses this same client, its own discovered tool schemas and its own storage. It does not need Gateway's `memory.db` tables or memory API names. Do not add a second native-memory toggle or revive the retired KB proxy for this purpose. Generic MCP access alone does not implement Gateway's automatic business capture, period notes, or Chat cache injection.
 
 ## Configuration
 
@@ -70,11 +86,13 @@ Both files must use `schemaVersion: 1`. A legacy top-level `[{"name":"...","url"
 
 - Streamable HTTP and stdio use the official `@modelcontextprotocol/client` SDK with automatic 2026/2025 protocol negotiation.
 - Connections are lazy. Searching, probing, reading, or invoking a server opens its single process-local client; concurrent connection attempts are coalesced.
+- A resource-capable server may omit `resources/templates/list` (Cua Driver 0.38.0 does). Only that optional request's structured `METHOD_NOT_FOUND` (`-32601`) becomes an empty template list; tools/resources remain discoverable. Other catalog errors still fail rather than silently claiming an empty result.
 - Defaults are a 10-second connection timeout, 60-second call timeout, 30-second Task foreground window, and four concurrent calls per server.
 - Read-only operations may reconnect once after a connection failure. A write or Tool call is not replayed automatically because that could duplicate side effects.
 - Reload rejects new work on replaced clients, lets in-flight calls drain for up to the smaller of their call timeout and 30 seconds, then closes the SDK client and any stdio child.
 - RPC configuration and probe commands share HogAgent's FIFO queue, so they apply after the active Agent turn. MCP catalog change notifications stage direct-tool changes for the terminal turn boundary.
 - Shutdown closes all MCP clients and stdio children.
+- Managed automation checks the requested tool against the discovered catalog after guard preparation and before native dispatch. Unknown or retired names such as Cua's old `screenshot` fail with `NOT_FOUND`; any prepared lease is released through the existing pre-dispatch failure path. Ordinary external MCP calls retain their behavior. Existing unknown-action journals and locks are not retroactively cleared.
 - Connection observers attach to the Client lifecycle; SDK transport callbacks retain responsibility for rejecting in-flight requests and clearing timers on disconnect. A closed transport fails its pending call immediately rather than waiting for the call timeout.
 
 ## Capability exposure

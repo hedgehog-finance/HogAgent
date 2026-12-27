@@ -131,6 +131,12 @@ export function enqueueCommand(command: RpcCommand): void {
     emitEvent({ type: "error", error: "Command must be an object with a non-empty 'type' field" });
     return;
   }
+  // These responses unblock a running tool. The state snapshot must also stay
+  // readable while a Prompt waits for payment approval or a host admission ACK.
+  if (command.type === 'respond_interaction' || command.type === 'automation_admitted' || command.type === 'get_state') {
+    void dispatchCommand(command);
+    return;
+  }
   if (command.type === "switch_session" && command.read_only === true) {
     // History reads only persisted data; it must remain available during a long
     // prompt without waiting for, cancelling or switching the active Harness.
@@ -315,6 +321,8 @@ async function runShutdownCallbacks(): Promise<void> {
 // ─── Built-in Command Handlers Registration ───────────────────────────────────
 
 export interface RpcHandlerContext {
+  onRespondInteraction?: (command: RpcCommand) => Promise<void>;
+  onAutomationAdmitted?: (command: RpcCommand) => Promise<void>;
   onPrompt: (command: RpcCommand) => Promise<void>;
   onSteer: (command: RpcCommand) => Promise<void>;
   onFollowUp: (command: RpcCommand) => Promise<void>;
@@ -322,6 +330,7 @@ export interface RpcHandlerContext {
   onNewSession: (command: RpcCommand) => Promise<void>;
   onResumeSession: (command: RpcCommand) => Promise<void>;
   onListSessions: () => void;
+  onSessionGroup: CommandHandler;
   onSwitchSession: (command: RpcCommand) => Promise<void>;
   onGetState: () => void;
   onSetModel: (command: RpcCommand) => Promise<void>;
@@ -345,6 +354,8 @@ export interface RpcHandlerContext {
 
 /** Register all built-in command handlers. */
 export function registerBuiltinHandlers(ctx: RpcHandlerContext): void {
+  if (ctx.onRespondInteraction) registerHandler('respond_interaction', ctx.onRespondInteraction);
+  if (ctx.onAutomationAdmitted) registerHandler('automation_admitted', ctx.onAutomationAdmitted);
   // Universal agent commands
   registerHandler("prompt", ctx.onPrompt);
   registerHandler("steer", ctx.onSteer);
@@ -352,6 +363,7 @@ export function registerBuiltinHandlers(ctx: RpcHandlerContext): void {
   registerHandler("abort", ctx.onAbort);
   registerHandler("new_session", ctx.onNewSession);
   registerHandler("resume_session", ctx.onResumeSession);
+  registerHandler("session_group", ctx.onSessionGroup);
   registerHandler("list_sessions", () => ctx.onListSessions());
   registerHandler("switch_session", ctx.onSwitchSession);
   registerHandler("get_state", () => ctx.onGetState());

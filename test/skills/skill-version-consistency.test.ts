@@ -1,18 +1,20 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const EXPECTED: Record<string, string> = {
-  "company-valuation": "3.0.5",
-  "doc-convert": "2.1.2",
-  "fin-calc": "1.0.4",
+  "doc-convert": "2.1.3",
   "gen-chart": "2.4.2",
-  "gen-ppt": "2.4.3",
+  "gen-ppt": "2.4.4",
   "skill-creator": "1.0.1",
   "table-convert": "1.1.2",
-  "tech-indicators": "1.1.2",
 };
 
 describe("bundled Skill versions", () => {
+  it("ships only the general-purpose Skill set", () => {
+    const bundled = readdirSync("skills").filter(name => existsSync(resolve("skills", name, "SKILL.md")));
+    expect(bundled.sort()).toEqual(Object.keys(EXPECTED).sort());
+  });
+
   it("keeps package, SKILL frontmatter, and lockfile root versions aligned", () => {
     for (const [name, expected] of Object.entries(EXPECTED)) {
       const directory = resolve("skills", name);

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as snapshots from '../../src/instruction-snapshot.ts';
 import { createSkillHandlers } from "../../src/handlers/skill-handlers.ts";
 import { RuntimeContextManager } from "../../src/runtime-context.ts";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -40,6 +41,19 @@ describe("Skill refresh and isolated validation", () => {
       expect(execFileSync).not.toHaveBeenCalled();
       expect(existsSync(join(root, '.hogagent'))).toBe(false);
     } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("only acknowledges install_skill for a name present in the refreshed inventory", async () => {
+    const { handlers } = fixture("quick");
+    const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    mocks.loadSkills.mockReturnValue([{ name: "demo" }]);
+    await handlers.onInstallSkill({ type: "install_skill", name: "fin-calc" });
+    await handlers.onInstallSkill({ type: "install_skill", name: "demo" });
+    const events = write.mock.calls.map(([line]) => JSON.parse(String(line)));
+    expect(events.filter(e => e.type === "skill_installed")).toEqual([
+      expect.objectContaining({ name: "demo", installed_skills: ["demo"] }),
+    ]);
+    expect(events).toContainEqual(expect.objectContaining({ type: "error", error: expect.stringContaining("fin-calc") }));
   });
 
   it.each(["standard", "quick"])("refreshes the shared inventory while preserving %s mode", async (mode) => {
@@ -88,6 +102,18 @@ describe("Skill refresh and isolated validation", () => {
       expect(Object.prototype.hasOwnProperty.call(skillsConfig, "__proto__")).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('requests the isolated view only for a stateless call and keeps the requested format', async () => {
+    const { handlers } = fixture('standard', '/tmp/stateless-workspace');
+    const render = vi.spyOn(snapshots, 'buildInstructionPrompt').mockReturnValue('frozen instructions');
+    mocks.llmChat.mockClear();
+    await handlers.onLlmChat({ type: 'llm_chat', text: 'input', system_prompt: 'return JSON only' });
+    expect(render).toHaveBeenCalledWith('/tmp/stateless-workspace', 'isolated');
+    const prompt = mocks.llmChat.mock.calls[0]?.[0]?.systemPrompt;
+    for (const text of ['frozen instructions', 'return JSON only', 'invocation_scope name="isolated"', 'Available tools for this invocation: none']) {
+      expect(prompt).toContain(text);
     }
   });
 

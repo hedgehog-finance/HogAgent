@@ -35,7 +35,9 @@ export interface IExtension {
 
 /** Agent context passed to extensions for registration and interaction. */
 export interface HogAgentContext {
-  /** Register one tool or an array of related tools with one Harness update. */
+  /** Register one tool or an array of related tools with one Harness update.
+   * Awaited tool-update callbacks must not re-enter registration/removal; such
+   * calls reject explicitly. Register after the owning update settles instead. */
   registerTool(
     tool: unknown,
     registration?: import("../tool-registry.ts").AgentToolRegistration,
@@ -182,8 +184,6 @@ export interface HogAgentConfig {
   theme?: string;
   /** User identifier (from CLI --user) */
   user?: string;
-  /** Memory system configuration (from hogagent.json) */
-  memory?: MemoryConfig;
 }
 
 export interface ArtifactRunState {
@@ -250,18 +250,13 @@ export interface ExtensionConfig {
   config?: Record<string, unknown>;
 }
 
-/** Memory system configuration (stored in hogagent.json memory field). */
-export interface MemoryConfig {
-  /** Whether the memory extension is enabled */
-  enabled: boolean;
-  /** Gateway KB MCP Server URL (e.g. "http://127.0.0.1:59101") */
-  mcpKbUrl?: string;
-}
 
 // ─── Capabilities ─────────────────────────────────────────────────────────────
 
 /** Capabilities reported in the ready event. */
 export interface Capabilities {
+  search?: import('../search-setup.ts').SearchSetupSnapshot;
+  automation?: import('../automation/types.ts').AutomationSnapshot;
   media?: import('../media/media-input.ts').MediaCapabilities;
   extensions: string[];
   builtin_tools: string[];
@@ -325,10 +320,6 @@ export interface Capabilities {
     compressorEnabled: boolean;
     compressThreshold: number;
     subagentMaxTurns: number;
-    /** Enable cross-session persistent memory (Gateway KB MCP) */
-    memoryEnabled: boolean;
-    /** Gateway KB MCP Server URL for memory */
-    memoryMcpKbUrl: string;
   };
 }
 

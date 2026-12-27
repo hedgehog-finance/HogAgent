@@ -8,13 +8,14 @@
 import { createLogger } from "./utils/logger.ts";
 import type { ModelConfig } from "./utils/types.ts";
 import { normalizeContextWindow } from "./model-window.ts";
+import { HEDGEHOG_DEFAULT_BASE_URL } from "./model-utils.ts";
 
 const log = createLogger("model-updater");
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 const OPENROUTER_URL = "https://openrouter.ai/api/v1/models";
-const HEDGEHOG_PROXY_URL = "https://api.ciweiai.com/api/llm/v1/models";
+const HEDGEHOG_PROXY_URL = `${HEDGEHOG_DEFAULT_BASE_URL}/models`;
 
 /** Per-request timeout in milliseconds. */
 const FETCH_TIMEOUT_MS = 15_000;
@@ -176,6 +177,13 @@ export function buildProviderModelUrls(provider: string, baseUrl?: string): stri
     addCandidate(appendPath(apiPath, "/v1/models"));
   }
   return candidates;
+}
+
+/** Compare the same public provider targets used for model discovery, including presets. */
+export function sameProviderEndpoint(provider: string, left?: string, right?: string): boolean {
+  if (left === right) return true;
+  const target = buildProviderModelUrls(provider, left)[0];
+  return !!target && target === buildProviderModelUrls(provider, right)[0];
 }
 
 function addProviderAuth(url: string, provider: string, apiKey?: string): {

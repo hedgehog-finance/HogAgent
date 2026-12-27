@@ -77,7 +77,11 @@ export function saveUserSettings(data: UserSettings): void {
     mkdirSync(dir, { recursive: true });
   }
   const path = getSettingsPath();
-  writeFileSync(path, JSON.stringify(data, null, 2) + "\n", "utf-8");
+  const saved = structuredClone(data);
+  for (const entry of Object.values(saved)) {
+    if (entry?.theme === DEFAULT_THEME) delete entry.theme;
+  }
+  writeFileSync(path, JSON.stringify(saved, null, 2) + "\n", "utf-8");
   log.debug("User settings saved", { path });
 }
 

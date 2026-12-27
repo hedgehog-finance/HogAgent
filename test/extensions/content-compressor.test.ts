@@ -110,6 +110,21 @@ describe("ContentCompressorExtension", () => {
   });
 
   describe("text compression", () => {
+    it.each([
+      "page tree ".repeat(4000),
+      JSON.stringify({ nodes: Array.from({ length: 3000 }, (_, id) => ({ id, name: `button ${id}` })) }),
+      `# Page\n${"page text ".repeat(4000)}`,
+    ])("preserves real screenshot blocks while compressing the accompanying observation", text => {
+      const screenshot = { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB" };
+      const result = ctx.harnessHandlers.get("tool_result")![0]({
+        toolName: "mcp_call_tool", toolCallId: "screen", input: {},
+        content: [{ type: "text", text }, screenshot],
+      }) as { content: unknown[] };
+      expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringMatching(/compressed/i) });
+      expect(result.content.slice(1)).toEqual([screenshot]);
+      expect(ctx.events.every(event => !JSON.stringify(event).includes(screenshot.data))).toBe(true);
+    });
+
     it.each([{ isError: true }, { details: { error: "read failed" } }])("preserves errors and recovery instructions at low thresholds: %j", async metadata => {
       await ext.applyConfigUpdate(true, { textThreshold: 1 });
       const result = ctx.harnessHandlers.get("tool_result")![0]({

@@ -1,8 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { scopedWorkspaceInstructions, type WorkspaceView } from './scoped-workspace-instructions.ts';
 import { getProjectRoot } from './config.ts';
 
 export interface InstructionSnapshot {
+  readonly managed: boolean;
   readonly system: string;
   readonly workspace: string;
   readonly supplement: string;
@@ -23,6 +25,7 @@ export function readInstructionSnapshot(workspace: string): Readonly<Instruction
   if (managed && !root?.trim()) throw new Error('Required workspace AGENTS.md is missing or empty; reconnect Gateway to repair it');
   if (!system.trim()) throw new Error('Required SYSTEM.md is empty');
   return Object.freeze({
+    managed,
     system: managed ? system : system + '\n\n' + readFileSync(join(getProjectRoot(), 'STANDALONE.md'), 'utf8'),
     workspace: root ?? optionalFile(join(getProjectRoot(), 'AGENTS.md')) ?? '',
     supplement: optionalFile(join(workspace, '.hogagent', 'hogagent.md')) ?? '',
@@ -57,10 +60,11 @@ export function parseGatewayProcessInstructions(raw = process.env.HOGAGENT_GATEW
 }
 
 /** Common immutable layers, reused by main, child, audit and stateless calls. */
-export function buildInstructionPrompt(workspace: string): string {
-  const rules = getInstructionSnapshot(workspace);
+export function buildInstructionPrompt(source: string | Readonly<InstructionSnapshot>, view: WorkspaceView = 'full'): string {
+  const rules = typeof source === 'string' ? getInstructionSnapshot(source) : source;
   let prompt = rules.system;
-  if (rules.workspace) prompt += '\n\n<workspace_instructions>\n' + rules.workspace + '\n</workspace_instructions>';
+  const workspaceRules = rules.managed ? scopedWorkspaceInstructions(rules.workspace, view) : rules.workspace;
+  if (workspaceRules) prompt += '\n\n<workspace_instructions>\n' + workspaceRules + '\n</workspace_instructions>';
   if (rules.supplement) prompt += '\n\n<hogagent_instructions>\n' + rules.supplement + '\n</hogagent_instructions>';
   if (rules.processInstructions.length) {
     const json = JSON.stringify(rules.processInstructions).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e').replaceAll('&', '\\u0026');

@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, isAbsolute } from "node:path";
 import { rmSync } from "node:fs";
+import { loadSkillsFromDirs } from "../../src/skill-loader.ts";
 import {
   loadConfig,
   discoverSkills,
@@ -204,16 +205,28 @@ describe("config module", () => {
   });
 
   describe("skill discovery", () => {
-    it("should discover workspace skills", () => {
+    it("ignores upgrade remnants and unpublished copies before choosing workspace overrides", () => {
+      process.env["HOGAGENT_PROJECT_ROOT"] = tempSystemDir;
+      const bundled = join(tempSystemDir, "skills");
       const wsSkillsDir = join(tempDir, ".hogagent", "skills");
-      mkdirSync(join(wsSkillsDir, "my-skill"), { recursive: true });
-      mkdirSync(join(wsSkillsDir, "another-skill"), { recursive: true });
-
-      const skills = discoverSkills(tempDir);
-      const wsSkills = skills.filter((s) => s.source === "workspace");
-      expect(wsSkills.length).toBe(2);
-      expect(wsSkills.map((s) => s.name)).toContain("my-skill");
-      expect(wsSkills.map((s) => s.name)).toContain("another-skill");
+      const install = (root: string, name: string) => {
+        mkdirSync(join(root, name), { recursive: true });
+        writeFileSync(join(root, name, "SKILL.md"), `---\nname: ${name}\ndescription: test\n---\n`);
+      };
+      mkdirSync(join(bundled, "fin-calc", "node_modules"), { recursive: true });
+      install(bundled, "doc-convert");
+      mkdirSync(join(wsSkillsDir, "doc-convert", "node_modules"), { recursive: true });
+      install(bundled, "demo");
+      install(wsSkillsDir, "demo");
+      install(wsSkillsDir, "demo.bak");
+      install(wsSkillsDir, ".demo.bak-172023a8-fdc5-4881-ad32-88a9d1f59ef4");
+      install(wsSkillsDir, ".demo.tmp-172023a8-fdc5-4881-ad32-88a9d1f59ef4");
+      install(wsSkillsDir, ".demo.tmp-A12bc3");
+      install(wsSkillsDir, ".demo.bak-1523-1790000000000");
+      expect(Object.fromEntries(discoverSkills(tempDir).map(s => [s.name, s.source]))).toEqual({
+        "doc-convert": "project", demo: "workspace", "demo.bak": "workspace",
+      });
+      expect(loadSkillsFromDirs(tempDir).map(s => s.name).sort()).toEqual(["demo", "demo.bak", "doc-convert"]);
     });
 
     it("should return no workspace skills when workspace skills directory is absent", () => {

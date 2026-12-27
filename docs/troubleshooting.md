@@ -261,6 +261,23 @@ npm run check
 npm install --legacy-peer-deps
 ```
 
+### Shared Chart Parser Is Stale
+
+**Symptom:** HogAgent build/check or Gateway packaging stops with `Shared chart parser is stale`.
+
+HogAgent build/check run parser freshness separately after `contracts:check`. The last npm banner can therefore name `contracts:check` even though contract validation passed and the following parser check failed.
+
+The shared parser or Markdown fence helper changed without refreshing HogAgent's committed JavaScript modules. This also covers range parsing such as `[120,000, 150,000)` in the shared helper. An error naming `scripts/markdownFence.js` also requires regeneration when `scripts/chart-data.js` itself is unchanged: the helper is shared with other frontend consumers. From the monorepo root, run:
+
+```bash
+npm --prefix hogagent run web:parser
+node hogagent/scripts/sync-chart-parser.mjs --check
+```
+
+After the shared range or reference-definition rules change, run `node_modules/.bin/vitest run test/unit/chart-parser.test.ts` from `hogagent/` to verify the generated modules also load without a frontend checkout.
+
+Include both `hogagent/scripts/chart-data.js` and `hogagent/scripts/markdownFence.js` in the change, then retry the original command. Keep the freshness check enabled. In a standalone checkout, restore both files from the matching revision; regeneration requires the monorepo sources.
+
 ---
 
 ## Debug Mode

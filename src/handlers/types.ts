@@ -336,7 +336,7 @@ export async function maybeAutoCompact(
     const usageRatio = tokens / contextWindow;
     const threshold = deps.config.compaction.autoCompactThreshold;
     const branchLeafId = branchEntries[branchEntries.length - 1]?.id ?? "empty";
-    const fingerprint = `${branchLeafId}:${harness.getModel().provider}:${harness.getModel().id}:${contextWindow}:${threshold}`;
+    const fingerprint = `${branchLeafId}:${harness.getModel().provider}:${harness.getModel().id}:${contextWindow}:${threshold}:${pendingPromptTokens}`;
 
     if (settledCompactionFingerprintByHarness.get(harness) === fingerprint) return;
 
@@ -358,7 +358,7 @@ export async function maybeAutoCompact(
       }
       settledCompactionFingerprintByHarness.set(
         harness,
-        `${settledLeafId}:${harness.getModel().provider}:${harness.getModel().id}:${contextWindow}:${threshold}`,
+        `${settledLeafId}:${harness.getModel().provider}:${harness.getModel().id}:${contextWindow}:${threshold}:${pendingPromptTokens}`,
       );
     }
   } catch (err) {

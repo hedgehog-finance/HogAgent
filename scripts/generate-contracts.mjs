@@ -3,7 +3,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
-const CONTRACT_FILES = ['agent-result.schema.json', 'artifact-manifest.schema.json', 'artifact-run-policy.schema.json', 'artifact-file-facts.ts', 'media-input.ts'];
+const CONTRACT_FILES = ['agent-result.schema.json', 'artifact-manifest.schema.json', 'artifact-run-policy.schema.json', 'artifact-file-facts.ts', 'media-input.ts', 'chat-message.ts'];
 
 function writeOrCheck(target, content, check) {
   if (check) {
@@ -24,6 +24,8 @@ export function generateContracts(contractsDir, targets, check, snapshotDir) {
   for (const { projectDir, schemaPath } of targets) {
     if (!check) mkdirSync(join(projectDir, 'src/media'), { recursive: true });
     writeOrCheck(join(projectDir, 'src/media/media-input.ts'), '// GENERATED from contracts/media-input.ts. Do not edit.\n' + inputs[4], check);
+    if (!check) mkdirSync(join(projectDir, 'src/protocol'), { recursive: true });
+    writeOrCheck(join(projectDir, 'src/protocol/chat-message.ts'), '// GENERATED from contracts/chat-message.ts. Do not edit.\n' + inputs[5], check);
     writeOrCheck(join(projectDir, schemaPath), output, check);
     writeOrCheck(join(projectDir, 'src/artifacts/artifact-file-facts.ts'), '// GENERATED from contracts/artifact-file-facts.ts. Do not edit.\n' + inputs[3], check);
   }

@@ -13,6 +13,7 @@ import type { RpcCommand } from "../utils/types.ts";
 import { emitEvent } from "../rpc.ts";
 import { createLogger } from "../utils/logger.ts";
 import { resetSearchSettingsCache } from "../tools/web-search.ts";
+import { getSearchSetupRuntime } from '../search-setup.ts';
 import { llmChat } from "../llm-chat.ts";
 import { loadSkillsFromDirs } from "../skill-loader.ts";
 import { getProjectRoot, saveSkillApiConfig, getSkillApiConfigPath, getSystemConfigSnapshot, loadSkillApiConfig, loadSystemConfig } from "../config.ts";
@@ -24,6 +25,9 @@ import { CompactionOperationError, isCompactionInProgress } from "../compaction-
 import { hasIncompleteOrchestration, hasPendingOrchestration } from "../long-task-orchestrator.ts";
 import { formatIsolatedRunContextForModel } from "../runtime-context.ts";
 import { filterSkillsByMode } from "../skills-filter.ts";
+import { getAutomationRuntime } from '../automation/runtime.ts';
+import { checkAutomationEnvironment } from '../automation/installer.ts';
+import { getExternalMcpExtension } from '../extensions/external-mcp/index.ts';
 
 const log = createLogger("core");
 
@@ -96,6 +100,7 @@ export function createSkillHandlers(deps: HandlerDeps, state: HandlerMutableStat
   function onResetSearchCache(): void {
     log.info("Search settings cache reset requested");
     resetSearchSettingsCache();
+    getSearchSetupRuntime()?.notify();
     emitEvent({ type: "search_cache_cleared" });
   }
 
@@ -133,7 +138,7 @@ export function createSkillHandlers(deps: HandlerDeps, state: HandlerMutableStat
       const model = harnessRef.current.getModel();
       await llmChat({
         text,
-        systemPrompt: `${buildInstructionPrompt(config.workspaceDir)}\n\n${systemPrompt ?? "You are a helpful assistant."}${runtimePrompt}${formatInstructionScope("isolated", [])}`,
+        systemPrompt: `${buildInstructionPrompt(config.workspaceDir, 'isolated')}\n\n${systemPrompt ?? "You are a helpful assistant."}${runtimePrompt}${formatInstructionScope("isolated", [])}`,
         model,
         thinkingLevel,
         timeoutMs,
@@ -160,18 +165,34 @@ export function createSkillHandlers(deps: HandlerDeps, state: HandlerMutableStat
     log.info("Skill install requested", { name });
     // Reload skills after installation
     await reloadSkills();
-    emitEvent({ type: "skill_installed", name });
+    if (!deps.allSkills.some(skill => skill.name === name)) {
+      emitEvent({ type: "error", error: `Skill '${name}' was not loaded. Place the Skill in .hogagent/skills/ and check its SKILL.md before retrying.` });
+      return;
+    }
+    emitEvent({ type: "skill_installed", name, installed_skills: deps.allSkills.map(skill => skill.name) });
   }
 
   // ─── onReloadConfig ─────────────────────────────────────────────────
 
   async function onReloadConfig(): Promise<void> {
     log.info("Config reload requested");
+    resetSearchSettingsCache();
+    getSearchSetupRuntime()?.notify();
     await reloadSkills();
     const extensions = loadSystemConfig().extensions ?? [];
     await applyExtensionConfigUpdates(extensions);
     config.extensions = extensions;
-    emitEvent({ type: "config_reloaded", systemConfig: getSystemConfigSnapshot(), builtin_tools: deps.harnessRef.current.getTools().map(tool => tool.name) });
+    const automation = getAutomationRuntime();
+    if (automation) {
+      automation.updateAvailability(await checkAutomationEnvironment());
+      await getExternalMcpExtension()?.reloadServers();
+      emitEvent({ type: 'automation_status', automation: automation.snapshot() });
+    }
+    emitEvent({
+      type: "config_reloaded", systemConfig: getSystemConfigSnapshot(),
+      builtin_tools: deps.harnessRef.current.getTools().map(tool => tool.name),
+      installed_skills: deps.allSkills.map(skill => skill.name),
+    });
   }
 
   // ─── onInstallSkillFromGit ──────────────────────────────────────────
@@ -206,10 +227,10 @@ export function createSkillHandlers(deps: HandlerDeps, state: HandlerMutableStat
       const result = installSkillDirectory(skillsDir, repoName, staging => {
         execFileSync(resolveGitBinary(), ["clone", "--depth", "1", parsedUrl.toString(), staging], { stdio: "pipe", timeout: 60000, env: getGitEnv() });
       });
-      if (result.installed) emitEvent({ type: "skill_installed", name: repoName, source: result.updated ? "git_updated" : "git" });
-      else emitEvent({ type: "skill_install_skipped", name: repoName, reason: "newer_exists", existingVer: result.existingVersion, incomingVer: result.incomingVersion });
-      // Reload skills
       await reloadSkills();
+      const installedSkills = deps.allSkills.map(skill => skill.name);
+      if (result.installed) emitEvent({ type: "skill_installed", name: repoName, installed_skills: installedSkills, source: result.updated ? "git_updated" : "git" });
+      else emitEvent({ type: "skill_install_skipped", name: repoName, installed_skills: installedSkills, reason: "newer_exists", existingVer: result.existingVersion, incomingVer: result.incomingVersion });
     } catch (err) {
       // git may be removed at runtime; clear the cache so the next call probes again and reports a helpful error.
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {

@@ -2,14 +2,21 @@
 
 ## Overview
 
+See the [current capability inventory](capability-inventory.md) for all five modules, default states and exact tool counts. Module initialization and tool registration are distinct: `external-mcp` can load without exposing tools.
+
 Extensions are the primary mechanism for adding functionality to HogAgent beyond the built-in tools. They can register tools, use Pi's hook system to intercept tool results, and emit RPC events.
 
-HogAgent ships with **6 built-in extensions**:
+Tool snapshots (including Sub-Agent snapshots) expose only committed registrations. Await `registerTool`/`unregisterTool`: operations share a queue with main-session tool scopes and session publication, and resolve the current Harness when execution begins. A registration cannot commit only to a retired Harness or overwrite a Quick/planning/final-summary restriction. Session replacement reconciles tools after any pending commit/rollback; `onHarnessReplaced` runs outside the queue and may await further registrations. Restoring a saved scope omits tools removed while that scope was active.
+
+Do not await another registration, removal or tool-scope change from an awaited `tools_update` callback: it would wait for the transaction currently invoking that callback. HogAgent rejects this reentry explicitly and permits the original transaction to roll back. Make the change after the owning update Promise has settled; `onHarnessReplaced` remains outside the queue and supports awaited registration. Independent callers still queue normally.
+
+Session publication waits for any previously started `onAgentAbort` callbacks without holding the tool queue, allowing those callbacks to finish tool cleanup against the old session. All cancellation callbacks run even when one throws synchronously, and settlement waits for every callback. Fast resume and writable history switches share this boundary; read-only history does not wait for cancellation.
+
+HogAgent ships with **5 built-in extensions**:
 - `content-compressor` — Automatic tool result compression
 - `sub-agent` — Isolated sub-agent spawning
 - `delivery-manager` — Run-policy-aware real-file delivery; `deliver_files` remains a compatibility tool
 - `artifact-manifest` — Always-on internal artifact classification, provenance and task snapshots; never a delivery
-- `memory` — Cross-session persistent memory via Gateway KB MCP Server (`memory_save` / `memory_search`)
 - `external-mcp` — Independent standard MCP Client with allowlisted capabilities and operation recovery
 
 ---
@@ -29,7 +36,7 @@ interface IExtension {
   /**
    * Initialize the extension.
    * @param context - HogAgentContext providing extension APIs
-   * @param config - Optional config from extensions.json
+   * @param config - Optional config from hogagent.json extensions[].config
    */
   initialize(context: HogAgentContext, config?: unknown): Promise<void>;
 
@@ -78,7 +85,7 @@ unregisterTool(name: string, ...additionalNames: string[]): Promise<void>;
 ```typescript
 {
   name: string;               // snake_case identifier
-  label?: string;             // Human-readable name
+  label: string;             // Human-readable name
   description: string;        // Description for LLM
   parameters: TSchema;        // TypeBox schema
   execute: (
@@ -258,11 +265,12 @@ Main AgentHarness
 - Each spawn reads the parent's **current** Harness via `context.getHarness()`, so model changes and session rebuilds are reflected. Sub-agents use their own fixed `minimal` thinking level.
 - An already-aborted parent signal prevents any sub-agent model request. The parent abort listener is removed when the sub-agent settles, including failures.
 - Execution and the single optional format repair share the same turn budget and cancellation checks. A valid final reply on the last allowed turn completes normally; an unfinished tool loop or a repair requiring another turn returns `max_turns_reached`. Format repair has no active tools or skills and cannot redo business work.
-- Provider failures return `error` without a format-repair request. Cancellation during execution or repair cannot return `completed`; parent cancellation and timeout retain the existing `timeout` status, with the diagnostic explaining the abort.
+- Parent cancellation and shutdown return `cancelled`; only the sub-agent's own elapsed deadline returns `timeout`. Cancellation is checked again immediately before provider dispatch, including during asynchronous Harness preparation. Both outcomes retain any reported usage.
+- Provider failures return `error` without a format-repair request. Cancellation during execution or repair cannot return `completed`; parent cancellation returns `cancelled`, while only the local deadline returns `timeout`.
 
 **Working model:**
 - Sub-agent shares the parent's `sessionTaskDir` (`<workspace>/tasks/<session-id>/`)
-- No independent sandbox — file operations happen in the same directory
+- No independent filesystem namespace — file operations share the same roots; inherited Bash retains its configured sandbox mode
 - Declared `output_files` must be regular files from the Session task directory or Project `publish/src/data`; directories, missing paths, workspace-root and arbitrary external-path fallbacks are filtered out with a warning. Directories are not expanded automatically.
 - Independent `InMemorySessionStorage` + `Session` + `AgentHarness`
 - `thinkingLevel: "minimal"` for lightweight reasoning
@@ -282,7 +290,7 @@ Main AgentHarness
 
 ### 3. delivery-manager
 
-**Purpose:** Delivers existing real files through the conversation event protocol and provides a session `final-output-*` fallback.
+**Purpose:** Delivers existing managed files through the conversation event protocol. Automatic selection uses the reconciled Manifest and run delivery policy; it does not independently scan filenames.
 
 **Configuration:**
 - No extra config needed. Deliveries are stored directly in the session task directory.
@@ -309,44 +317,11 @@ Project files remain available through the Project Manifest/API. They are sent t
 
 **Purpose:** In standalone mode, updates the hidden `.hedgehog/artifact-manifest.json` and per-run snapshots before `agent_end`. Gateway-owned runs skip this write so Gateway performs one authoritative reconciliation. It classifies intermediate, raw, regular and deliverable files, records current-task changes and integrity warnings, and never emits a delivery event. See [Artifact Manifest](./artifact-manifest.md).
 
-### 5. memory
+### 5. external-mcp
 
-**Purpose:** Provides cross-session persistent memory by delegating to the Gateway KB MCP Server over HTTP JSON-RPC 2.0. Enables the agent to save and recall market insights, research conclusions, portfolio changes, reviews, and quant strategies across sessions.
+**Purpose:** Connects independently configured external MCP services. When an effective server is enabled, registers the existing five meta tools (`mcp_discover`, `mcp_call_tool`, `mcp_read_resource`, `mcp_get_prompt`, `mcp_operation`) and any configured allowlisted direct `mcp__<server>__<tool>` exposure. Both forms are top-level-only; Quick and Sub-Agents do not receive them. With no effective enabled servers, it registers none.
 
-**Configuration** (from `hogagent.json` `memory` section):
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `enabled` | boolean | Whether the memory extension registers its tools. If `false` or absent, initialization is skipped. |
-| `mcpKbUrl` | string | Gateway KB MCP Server endpoint (e.g. `http://127.0.0.1:59101`). If empty, registration is skipped with a warning. |
-
-> The Gateway auto-fills `mcpKbUrl` (and defaults `enabled: true`) into `hogagent.json` on connect when its MCP server is available, unless the user has already set a value. Toggling memory takes effect on the **next session** (a `reload_config` does not re-initialize extensions).
-
-**System prompt integration:** when both `memory_save` and `memory_search` are
-registered, `buildSystemPrompt` adds a `memory_extension` section under
-`memory_guidance` with the extension's save/search rules. The extension takes
-priority over `hog-memory`: if both are available, the skill is ignored and no
-`hog_memory_skill` section is emitted. The fallback skill is also omitted from
-the model-visible `available_skills` catalog for that prompt.
-
-When the extension is unavailable and `hog-memory` is used as the fallback,
-its prompt uses the workspace-derived `SKILL.md` path and translates the same
-proactive save, tag, and search guidance into the skill's `save`/`search`
-operations without embedding CLI implementation details.
-
-**Tools provided:**
-
-| Tool | Description | Backing MCP method |
-|------|-------------|--------------------|
-| `memory_save` | Save a memory entry. `tags` MUST include stock codes (exchange-suffixed, e.g. `600519.SH`), Shenwan L1 industry (e.g. `食品饮料`), and key topics. Params: `content`, `task_type?`, `tags`, `task_desc?`. The extension forwards the trusted current task `work_id` when available; otherwise it omits it and never invents one. | `kb_memory_create` |
-| `memory_search` | Search memories by `query`, `task_type`, `stock_codes`, `industry`, `tags`, `limit`. | `kb_memory_search` |
-
-**task_type categories:** `market_insight` / `research_record` / `portfolio` / `review` / `strategy_quant` / `other`
-
-**Robustness notes:**
-- **Bounded requests:** every MCP call uses `AbortSignal.timeout(15000)`, so an unresponsive Gateway KB MCP Server cannot hang a tool call — it fails after 15s and the error is returned as tool output rather than blocking the agent.
-- **Work attribution:** `memory_save` reads `work_id` only from the current Gateway-provided task tracking context and passes it to `kb_memory_create`; the Gateway stores it as `source_work_id`. Empty or unavailable IDs are omitted.
-- **`limit` clamping:** `memory_search` clamps `limit` to the Gateway's accepted range `[1, 50]` (via `Math.min(Math.max(1, Math.floor(limit)), 50)`) before sending. This avoids a hard schema rejection on the Gateway (its `MemorySearchParamsSchema` enforces `min(1).max(50)`), which would otherwise cause the entire search to fail when the model requests an out-of-range value.
+Configuration lives in system/workspace `mcp-servers.json`. Service installation, connectivity, capability allowlists and native-operation state are separate from extension enablement. Use existing settings/probe/reload RPCs; see [External MCP](external-mcp.md) and [computer automation](computer-automation.md). No payment/setup/reconciliation tool is added by this extension.
 
 ---
 
@@ -355,9 +330,9 @@ operations without embedding CLI implementation details.
 ### Step 1: Create the Extension
 
 ```typescript
-// my-extension/index.ts
+// Source checkout: extensions/my-extension/index.ts
 import { Type } from "@sinclair/typebox";
-import type { IExtension, HogAgentContext } from "hogagent";
+import type { IExtension, HogAgentContext } from "../../src/utils/types.ts";
 
 export class MyExtension implements IExtension {
   name = "my-extension";
@@ -366,8 +341,9 @@ export class MyExtension implements IExtension {
 
   async initialize(context: HogAgentContext): Promise<void> {
     // Register a custom tool
-    context.registerTool({
+    await context.registerTool({
       name: "my_custom_tool",
+      label: "My Custom Tool",
       description: "Does something useful",
       parameters: Type.Object({
         input: Type.String({ description: "Input data" }),
@@ -405,11 +381,13 @@ Place compiled `index.js` in:
 
 ### Step 3: Configure (Optional)
 
-In `extensions.json`:
+Merge an entry into `hogagent.json` (preserve existing settings and entries):
 ```json
-[
-  { "name": "my-extension", "enabled": true, "config": { "key": "value" } }
-]
+{
+  "extensions": [
+    { "name": "my-extension", "enabled": true, "config": { "key": "value" } }
+  ]
+}
 ```
 
 ### Step 4: Verify
@@ -425,14 +403,13 @@ Start HogAgent — the `ready` event's capabilities will include your extension 
    2. `sub-agent`
    3. `artifact-manifest` (always enabled; old config cannot disable the internal protocol)
    4. `delivery-manager`
-   5. `memory`
    6. `external-mcp`
 
 2. **External extensions** discovered from:
    - `~/.hogagent/extensions/<name>/index.js` (system)
    - `<workspace>/extensions/<name>/index.js` (workspace)
 
-3. **Filtered** by `extensions.json` (disabled = excluded)
+3. **Filtered** by `hogagent.json.extensions`: content compression is opt-in; other extensions default on; `artifact-manifest` cannot be disabled. Loaded compressor settings and sub-agent limits support their existing runtime update hooks. Loading/unloading other modules requires a process restart.
 
 4. **Initialized** sequentially (built-ins first, then externals)
 
@@ -455,3 +432,13 @@ FileDelivery 将配置快照、历史回执和收尾 Promise 绑定到同一 run
 ### Sub-agent usage ownership
 
 The sub-agent completion event preserves the parent Session and the Work/Task tracking identifiers captured when it was spawned. Its aggregate usage is independent of the parent message_end stream and is added once to parent consumption; audit-model calls remain separate. The cross-component usage accounting audit is maintained in the Gateway project.
+
+## Long-term memory migration
+
+The native memory extension and its tools are retired. Use the Gateway-distributed hog-gateway-tools Skill through authenticated General MCP. See [Gateway long-term memory](skills.md#unified-long-term-memory-skill) for ownership, the 1800-token content limit, and capture/migration flows.
+
+`memory_save` and `memory_search` are not registered native tools; there is no native `memory_recall` tool either. The removed extension only forwarded calls to KB MCP 59101 and never implemented a standalone database. `memory.enabled` and `memory.mcpKbUrl` left in existing config files do not enable anything. Built-in extension inventories and model tool definitions reflect the remaining extensions; custom external extensions are preserved.
+
+Standalone HogAgent can use the Skill with an accessible Gateway and an authorized external-client Token, or connect another memory provider through the independent External MCP client. The provider may use its own storage and MCP tool schemas. Gateway period notes and Chat cache injection remain Gateway-owned features, not features of the generic MCP client.
+
+`npm run build` removes only stale `dist/src/extensions/memory/` and the corresponding compiled extension test files before compilation; TypeScript alone would otherwise leave deleted-source artifacts in an incremental checkout. It does not remove user config, external extensions or memory data.

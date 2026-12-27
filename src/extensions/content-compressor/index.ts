@@ -1,3 +1,4 @@
+import { DEFAULT_COMPRESS_THRESHOLD } from "../../config.ts";
 /**
  * Content Compressor Extension
  *
@@ -27,7 +28,6 @@ import type { AgentHarness } from "../../vendor/agent/harness/agent-harness.ts";
 
 const log = createLogger("content-compressor");
 
-const DEFAULT_TEXT_THRESHOLD = 5000;
 
 // Bug 17 fix: Limit max store entries to prevent unbounded memory growth in long sessions
 const MAX_STORE_ENTRIES = 200;
@@ -58,7 +58,7 @@ export class ContentCompressorExtension implements IExtension {
   /** Can be disabled at an idle boundary; enabling again requires a new process. */
   private enabled = true;
   private entryCounter = 0;
-  private textThreshold = DEFAULT_TEXT_THRESHOLD;
+  private textThreshold = DEFAULT_COMPRESS_THRESHOLD;
 
   async initialize(context: HogAgentContext, _config?: unknown): Promise<void> {
     this.context = context;
@@ -231,7 +231,9 @@ export class ContentCompressorExtension implements IExtension {
           original_length: fullText.length,
           compressed_length: compressed.content[0]!.text.length,
         });
-        return { content: compressed.content };
+        // Media is model input, not expendable text. Compressing a long tree or
+        // page must not silently remove its accompanying screen observation.
+        return { content: [...compressed.content, ...content.filter(block => block.type !== "text")] };
       };
 
       // 1. Structured JSON → keep full structure, sample long arrays in place

@@ -1,6 +1,16 @@
 // GENERATED from frontend/web2/lib/markdown/briefingChartData.ts. Do not edit.
+import { maskMarkdownInlineCode, readMarkdownBlockFences } from "./markdownFence.js";
 export const findBriefingChartDataSection = (content) => {
-    const match = /\[图表数据\]|^ {0,3}#{1,6}[ \t]+图表数据[ \t]*$/m.exec(content);
+    const source = maskMarkdownInlineCode(content, '\0');
+    let prose = '';
+    let offset = 0;
+    for (const { start, end } of readMarkdownBlockFences(content)) {
+        prose += source.slice(offset, start) + source.slice(start, end).replace(/[^\r\n]+/g, line => '\0'.repeat(line.length));
+        offset = end;
+    }
+    prose += source.slice(offset);
+    const match = /^ {0,3}(?:(?:#{1,6}[ \t]*)?(?:\[图表数据\]|\*\*\[图表数据\]\*\*)|#{1,6}[ \t]+图表数据)(?:[ \t]+#+)?[ \t]*$/m
+        .exec(prose);
     return match ? { start: match.index, end: match.index + match[0].length } : null;
 };
 const isRecord = (value) => (Boolean(value) && typeof value === 'object' && !Array.isArray(value));
@@ -102,6 +112,14 @@ const stripJsFunctionLiterals = (text) => {
     }
     return result;
 };
+function uniformSeriesType(series) {
+    if (!Array.isArray(series) || !series.length)
+        return undefined;
+    const first = isRecord(series[0]) ? series[0].type : undefined;
+    if (typeof first !== 'string' || !['bar', 'line', 'pie', 'radar', 'scatter', 'heatmap'].includes(first))
+        return undefined;
+    return series.every(item => isRecord(item) && item.type === first) ? first : undefined;
+}
 /** Recover the known field mix-up only when option contains descriptive metadata. */
 const recoverMisplacedChartOption = (parsed) => {
     if (typeof parsed.chart !== 'string' || !parsed.chart.trim().startsWith('{') || !parsed.option)
@@ -113,11 +131,8 @@ const recoverMisplacedChartOption = (parsed) => {
         const option = JSON.parse(parsed.chart);
         if (!isRecord(option) || !Array.isArray(option.series) || option.series.length === 0)
             return parsed;
-        const seriesTypes = option.series.map(series => isRecord(series) ? series.type : undefined);
-        const chart = seriesTypes[0];
-        if (typeof chart !== 'string' || !['bar', 'line', 'pie', 'radar', 'scatter', 'heatmap'].includes(chart))
-            return parsed;
-        if (!seriesTypes.every(type => type === chart))
+        const chart = uniformSeriesType(option.series);
+        if (!chart)
             return parsed;
         return { chart, option };
     }
@@ -145,7 +160,7 @@ export const parseBriefingChartData = (raw) => {
                 || isRecord(parsed.yAxis)
                 || (typeof parsed.chart === 'string' && Array.isArray(parsed.data))) {
                 return {
-                    chart: typeof parsed.chart === 'string' ? parsed.chart : 'line',
+                    chart: typeof parsed.chart === 'string' ? parsed.chart : uniformSeriesType(parsed.series) ?? 'line',
                     option: parsed,
                 };
             }
@@ -201,24 +216,35 @@ const findJsonObjectEnd = (text, startIndex) => {
     }
     return -1;
 };
-export const extractBriefingChartDataMap = (content) => {
+const CHART_ENTRY = /[ \t\r\n]*(?:(?:[-*+]|\d+[.)])[ \t]+)?(\{图\d+\})[ \t]*(?::[ \t\r\n]*)?\{/y;
+export function readBriefingChartDataEntry(content, offset) {
+    CHART_ENTRY.lastIndex = offset;
+    const match = CHART_ENTRY.exec(content);
+    if (!match)
+        return null;
+    const start = CHART_ENTRY.lastIndex - 1;
+    const close = findJsonObjectEnd(content, start);
+    const newline = content.indexOf('\n', Math.max(start, close));
+    return { id: match[1], start, close, end: newline < 0 ? content.length : newline };
+}
+/** A footer owns its heading and consecutive chart entries. Later report prose is independent. */
+export function readBriefingChartDataFooter(content) {
     const section = findBriefingChartDataSection(content);
     if (!section)
-        return {};
-    const chartDataContent = content.slice(section.end);
+        return null;
     const chartDataMap = {};
-    const chartEntryPattern = /(\{图\d+\})\s*(?::\s*)?\{/g;
-    let match;
-    while ((match = chartEntryPattern.exec(chartDataContent)) !== null) {
-        const chartId = match[1];
-        const jsonStartIndex = chartEntryPattern.lastIndex - 1;
-        const jsonEndIndex = findJsonObjectEnd(chartDataContent, jsonStartIndex);
-        if (jsonEndIndex < 0)
-            continue;
-        const chartData = parseBriefingChartData(chartDataContent.slice(jsonStartIndex, jsonEndIndex + 1));
+    let end = section.end;
+    for (;;) {
+        const entry = readBriefingChartDataEntry(content, end);
+        if (!entry)
+            break;
+        end = entry.end;
+        if (entry.close < 0)
+            break;
+        const chartData = parseBriefingChartData(content.slice(entry.start, entry.close + 1));
         if (chartData)
-            chartDataMap[chartId] = chartData;
-        chartEntryPattern.lastIndex = jsonEndIndex + 1;
+            chartDataMap[entry.id] = chartData;
     }
-    return chartDataMap;
-};
+    return { start: section.start, end, chartDataMap };
+}
+export const extractBriefingChartDataMap = (content) => readBriefingChartDataFooter(content)?.chartDataMap ?? {};

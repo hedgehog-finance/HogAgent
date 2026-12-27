@@ -8,7 +8,6 @@ import { join } from "node:path";
 vi.mock("../../src/extensions/sub-agent/index.ts", () => ({ SubAgentExtension: class { name = "sub-agent"; async initialize() {} } }));
 vi.mock("../../src/extensions/artifact-manifest/index.ts", () => ({ ArtifactManifestExtension: class { name = "artifact-manifest"; async initialize() {} } }));
 vi.mock("../../src/extensions/delivery-manager/index.ts", () => ({ DeliveryManagerExtension: class { name = "delivery-manager"; async initialize() {} } }));
-vi.mock("../../src/extensions/memory/index.ts", () => ({ MemoryExtension: class { name = "memory"; async initialize() {} } }));
 vi.mock("../../src/extensions/external-mcp/index.ts", () => ({ ExternalMcpExtension: class { name = "external-mcp"; async initialize() {} } }));
 
 import { AgentHarness } from "../../src/vendor/agent/harness/agent-harness.ts";
@@ -23,7 +22,7 @@ import { createReadTool } from "../../src/tools/builtin-tools.ts";
 import { buildSystemPrompt } from "../../src/system-prompt.ts";
 import { createModelHandlers } from "../../src/handlers/model-handlers.ts";
 import { createSkillHandlers } from "../../src/handlers/skill-handlers.ts";
-import { loadConfig, saveSystemConfig } from "../../src/config.ts";
+import { getSystemConfigSnapshot, loadConfig, saveSystemConfig } from "../../src/config.ts";
 import { beginInstructionSnapshot, endInstructionSnapshot } from "../../src/instruction-snapshot.ts";
 import type { Model } from "../../src/vendor/ai/types.ts";
 import { registerApiProvider, unregisterApiProviders } from "../../src/vendor/ai/api-registry.ts";
@@ -83,6 +82,20 @@ describe("compression configuration and actual model tools", () => {
 
   function lastToolNames(): string[] { return (requests.at(-1)?.tools ?? []).map((tool: any) => tool.function.name); }
   function lastSystem(): string { return requests.at(-1).messages.filter((message: any) => message.role === "system" || message.role === "developer").map((message: any) => message.content).join("\n"); }
+
+  it('does not register or serialize native memory tools even with legacy memory enabled on disk', async () => {
+    saveSystemConfig({ memory: { enabled: true, mcpKbUrl: 'http://127.0.0.1:59101/mcp' } } as never);
+    const f = await fixture();
+    expect(f.config).not.toHaveProperty('memory');
+    expect(getSystemConfigSnapshot()).not.toHaveProperty('memoryEnabled');
+    expect(getSystemConfigSnapshot()).not.toHaveProperty('memoryMcpKbUrl');
+    await f.harnessRef.current.prompt('hello');
+    for (const name of ['memory_save', 'memory_search', 'memory_recall']) {
+      expect(f.registry.snapshotTopLevel().map(tool => tool.name)).not.toContain(name);
+      expect(lastToolNames()).not.toContain(name);
+    }
+    expect(lastSystem()).not.toContain('<memory_guidance>');
+  });
 
   it.each(["collision", "storage"])("leaves no partial tools or compression hook after initialization fails: %s", async failure => {
     const f = await fixture(false);

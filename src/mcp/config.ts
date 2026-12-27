@@ -76,7 +76,12 @@ export const ExternalMcpConfigSchema = Type.Object({
 export type ExternalMcpServerConfig = Static<typeof ExternalMcpServerSchema>;
 export type ExternalMcpConfig = Static<typeof ExternalMcpConfigSchema>;
 export type ExternalMcpConfigSource = "system" | "workspace";
-export type EffectiveExternalMcpServer = ExternalMcpServerConfig & { source: ExternalMcpConfigSource };
+export type EffectiveExternalMcpServer = ExternalMcpServerConfig & {
+  source: ExternalMcpConfigSource;
+  /** Host-generated only; never accepted by the editable MCP config schema. */
+  managedAutomation?: true;
+  managedEnvironment?: Record<string, string>;
+};
 
 export const EMPTY_EXTERNAL_MCP_CONFIG: ExternalMcpConfig = Object.freeze({
   schemaVersion: 1,

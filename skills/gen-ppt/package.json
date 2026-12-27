@@ -1,7 +1,7 @@
 {
   "name": "gen-ppt",
   "license": "GPL-3.0",
-  "version": "2.4.3",
+  "version": "2.4.4",
   "private": true,
   "type": "module",
   "description": "Generate validated editable PPTX presentations from JSON or HTML slides from Markdown",

@@ -48,6 +48,10 @@ lines.on("line", (line) => {
       send(request.id, { resources: [{ uri: "docs://allowed/readme", name: "Readme", mimeType: "text/plain" }] });
       break;
     case "resources/templates/list":
+      if (process.argv.some(arg => arg.startsWith('--templates-error='))) {
+        fail(request.id, Number(process.argv.find(arg => arg.startsWith('--templates-error=')).split('=')[1]), 'Template catalog fixture failure');
+        break;
+      }
       send(request.id, { resourceTemplates: [{ uriTemplate: "docs://allowed/{id}", name: "Document" }] });
       break;
     case "resources/read":

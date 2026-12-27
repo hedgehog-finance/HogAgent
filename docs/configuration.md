@@ -1,12 +1,12 @@
 # HogAgent Configuration Reference
 
-Gateway development launchers share the original ~/.hedgehoggateway and ~/.hogagent directories and ports. Only one configuration runs at a time. Stop Gateway and standalone HogAgent before changing services, then log in again; HogAgent persists the selected endpoint/key pair through its existing configuration API. Projects and business data are not moved or removed. See [configuration switching](../../ciwei-ai/docs/local-development.md).
+Gateway development launchers share the original ~/.hedgehoggateway and ~/.hogagent directories and ports. Only one configuration runs at a time. Stop Gateway and standalone HogAgent before changing services, then log in again; HogAgent persists the selected endpoint/key pair through its existing configuration API. Projects and business data are not moved or removed. See the [configuration API](configuration-api.md).
 
-Enabled development data Skills use production services. With the production API, Gateway synchronizes the current account Data Key and ignores stale `HEDGEHOG_DEV_DATA_API_KEY` copies; local/test API environments still require that explicit borrowed production key. Partial tests may explicitly select `--skills=off`: all Skills are excluded on startup/reload and credential seeding is skipped, without deleting saved entries. No data key is required in this mode. Models default to `--llm=selected`; only `--llm=prod` borrows the formal LLM endpoint/key. Gateway uses HogAgent's configuration API for persistence in the shared ~/.hogagent directory. Production ignores these overrides. Restart and reconnect after changes. See [device-only testing](../../hedgehog-gateway/docs/standalone-development.md).
+Development data Skills and models default to the selected service and account. Gateway pairs the data key with that service’s `/api/data` URL. Only an explicit `--skills=prod` for local or preproduction uses a borrowed production data key. Production sign-in ignores stale copies. The three legacy data Skills remain disabled on local and preproduction. Use `--skills=off` to disable all Skills and skip seeding. Only `--llm=prod` borrows a production model key. Gateway uses the HogAgent configuration API to persist credentials in the shared user directory. Restart and sign in again after switching services.
 
 With `HEDGEHOG_DEV_ENDPOINTS=1` and non-production `NODE_ENV`, `hedgehog-company-index-data`, `hedgehog-macro-industry-data`, and `hedgehog-news-reports` are excluded during startup/reload and skipped by credential seeding only when the selected API is not `https://api.ciweiai.com/api`. Production-API development loads them and synchronizes their shared `api-key` on login, renewal and account changes. Their external scripts still read production HOME; the user chose to leave that repository unchanged. Files and saved entries are retained, and production still loads them. This is Skill availability policy, not an OS sandbox against arbitrary manually invoked scripts. Standalone test instances need the same development marker as managed instances.
 
-LLM `providerBaseUrls.hedgehog` retains the managed endpoint even when a third-party provider is active, so model discovery and switching back cannot send a test key to the production default. Existing model preferences and disabled audit remain unchanged. User sk-/api- keys never enter Web2/App bundles.
+LLM `providerBaseUrls.hedgehog` retains the managed endpoint even when a third-party provider is active, so model discovery and switching back cannot send a test key to the production default. Existing model preferences and disabled audit remain unchanged. Main and audit models inherit environment credentials only for the same provider and service address. Changing the address in Gateway clears the key in the edited field before model discovery. Cached keys retain their associated addresses, and the client cannot overwrite those associations directly. User sk-/api- keys never enter Web2/App bundles.
 
 ## Configuration Priority
 
@@ -14,9 +14,15 @@ LLM `providerBaseUrls.hedgehog` retains the managed endpoint even when a third-p
 CLI args  >  --config file  >  llm-settings.json  >  workspace config  >  user config (~/.hogagent)  >  env vars  >  defaults
 ```
 
-> **Note:** The `--config` file is a config source that provides values but does NOT override CLI arguments. It sits between llm-settings.json and workspace config in the priority chain.
+> **Note:** The `--config` file is a config source that provides values but does NOT override CLI arguments. It takes precedence over llm-settings.json.
 
 ---
+
+HogAgent compares editable preferences with the current defaults on save. Missing fields are resolved at load time and during live updates. Resetting an override removes it from disk. This covers model and thinking preferences, compaction, audit limits, system options, supported search options, theme and Skill task flags. The standalone process uses the environment supplied by its launcher. It does not read the Gateway or Web2 dotenv files.
+
+For a configured Hedgehog account, model selection, configuration reads and live reload all resolve the same omitted default model ID. Credential renewal preserves this behavior. An empty configuration does not select a provider, and an explicit model or a third-party provider keeps its own selection.
+
+An explicit audit shutdown (`provider: "close"`), credentials, their endpoint bindings, automation consent and unknown settings survive preference saves. Zero audit retries is an override whenever the environment default differs. Session-free system updates and the running agent share the same save routine. Only the separate automation action may change consent.
 
 ## Default Directories
 
@@ -30,14 +36,14 @@ CLI args  >  --config file  >  llm-settings.json  >  workspace config  >  user c
 
 Standalone workspace selection (CLI/RPC or Web UI) and `createHogAgent()` initialize `<workspace>/AGENTS.md` before reading instructions. A fresh `default` CLI/Web user is automatically registered at `<HOGAGENT_USER_DIR>/workspace`, normally `~/.hogagent/workspace`; `default` is a user key, not a required directory name. An explicit workspace or existing user mapping takes precedence. Other unknown named users still require `--workspace`. The programmatic default also honors `HOGAGENT_USER_DIR`.
 
-HogAgent ships its own template, currently **1.0.0**, compiled from `src/standalone-agents-template.ts`. Its content adapts general research, Skill, file, delegation and delivery principles; it contains no Gateway-only rules or supplemental business section. Neither generation, build nor runtime reads Gateway templates. Native execution/protocol rules remain in `SYSTEM.md` and `STANDALONE.md`.
+HogAgent ships its own template, currently **1.0.2**, compiled from `src/standalone-agents-template.ts`. The template covers objective task execution, Skill use, files, delegation and delivery. Upgrading from 1.0.1 removes the financial role from the managed section and preserves personal instructions. Neither generation, build nor runtime reads Gateway templates. Native execution/protocol rules remain in `SYSTEM.md` and `STANDALONE.md`. Sub-agents may execute only simple, bounded, independent subtasks; complex tasks stay with the main agent. Native instructions also require eligible delivery copies for temporary report images, updated references and complete companion selections.
 
 The generated file has this structure (the full template replaces the abbreviated content below):
 
 ```markdown
 <!-- hogagent:managed-agents:start -->
 # HogAgent Workspace Rules
-version: 1.0.0
+version: 1.0.2
 
 ...HogAgent-maintained rules...
 <!-- hogagent:managed-agents:end -->
@@ -142,6 +148,8 @@ Automatically saved by the WebUI settings panel, can also be manually edited:
 
 Model discovery is optional. When `baseUrl` is supplied it takes precedence over provider presets; HogAgent accepts an API root, a versioned root, a complete `/chat/completions`/`responses` URL, or `/models` itself and derives model-list candidates. For an unversioned root it tries both `<base>/models` and `<base>/v1/models`. Custom providers may be queried without an API key. If discovery fails, the Web UI keeps direct model-ID input available for both the main and audit models.
 
+Hedgehog discovery preserves LiteLLM catalog `name` values alongside `id`. The WebUI composer displays `name` for Hedgehog options, falling back to `id` when the name is missing or blank. Option values, saved settings and inference requests continue to use the original ID; other providers retain their existing composer labels.
+
 Gateway-managed Hedgehog credential synchronization updates the issuing service's `baseUrl` together with its nonempty key, for both Hedgehog main and audit models. Switching local/test/production must not leave a new key pointing at the previous environment. Model IDs, thinking preferences, disabled audit and non-Hedgehog provider settings remain unchanged. Use a separate Custom provider for a user-managed proxy endpoint; the managed Hedgehog endpoint follows Gateway's credential source.
 
 Missing, invalid, too-small, or legacy 200,000-token windows use the product default of 500,000 tokens; other explicit valid windows are preserved. Unknown model IDs may be selected and are validated by the provider on the next call. Before inference, a pasted terminal `/models`, `/chat/completions`, `/responses`, or `/messages` path is reduced to the SDK API root, so successful discovery cannot leave a duplicated runtime path. An explicitly empty custom-provider API key overrides inherited environment credentials; HogAgent supplies only an in-memory placeholder required by the OpenAI client and does not persist it. When WebUI intentionally omits a non-custom Key that came from the environment, `save_settings` preserves that live credential instead of writing an empty replacement. Gateway-managed and standalone HogAgent share persisted credentials: LLM keys in `llm-settings.json`, and data API keys in each corresponding Skill entry of `skills_config.json`. Gateway calls the [HogAgent configuration API](configuration-api.md) on login, renewal, key updates and account switches, even without a connected Agent. HogAgent owns file persistence and model discovery; Gateway internal services continue using its account keys.json. Managed mode neither strips these keys nor prevents saving them; omitted keys preserve existing credentials. MCP credentials retain their separate process-environment contract. Existing `set_model`, `set_llm_provider`, and `save_settings` request shapes remain supported, and queued changes apply before the next turn.
@@ -155,12 +163,12 @@ An explicit empty Key clears a credential; omitting it preserves the saved value
 ```json
 {
   "provider": "brave",
-  "active_provider": "bocha",
+  "active_provider": "brave",
   "api_key": "your-api-key",
   "providers": {
     "brave": { "api_key": "..." },
     "tavily": { "api_key": "..." },
-    "bocha": { "api_key": "...", "freshness": "noLimit", "categories": ["finance"] },
+    "bocha": { "api_key": "...", "freshness": "noLimit", "categories": ["technology"] },
     "metaso": { "api_key": "...", "mode": "simple" },
     "zhipu": { "api_key": "...", "model": "glm-4-flash" },
     "volcengine": { "api_key": "...", "model": "doubao-pro-latest" },
@@ -171,10 +179,12 @@ An explicit empty Key clears a credential; omitting it preserves the saved value
 
 | Field | Description |
 |-------|-------------|
-| `provider` | Last configured search provider (auto-updated when saving) |
-| `active_provider` | **Currently active search provider** (controlled by WebUI selector) |
-| `api_key` | General API Key, used as default for all providers |
+| `provider` | Selected search provider, falling back to `HOGAGENT_SEARCH_PROVIDER` and then `custom` |
+| `active_provider` | Compatibility field that mirrors the saved provider selection |
+| `api_key` | Legacy key for the selected provider only |
 | `providers` | Per-provider independent configuration (overrides top-level `api_key`) |
+
+The settings form and search tool resolve the same provider options. Saved keys retain their destination. Changing that destination without supplying a replacement key clears the previous key. Environment keys apply only to the corresponding provider and its configured default destination. Options matching their defaults are omitted unless needed to bind a credential.
 
 ### `user_settings.json`
 
@@ -209,11 +219,7 @@ WebUI validates a user restored from its URL or browser storage before connectin
     { "name": "content-compressor", "enabled": false, "config": { "textThreshold": 5000 } },
     { "name": "sub-agent", "enabled": true, "config": { "maxTurns": 50 } },
     { "name": "delivery-manager", "enabled": true }
-  ],
-  "memory": {
-    "enabled": true,
-    "mcpKbUrl": "http://127.0.0.1:59101"
-  }
+  ]
 }
 ```
 
@@ -226,15 +232,13 @@ WebUI validates a user restored from its URL or browser storage before connectin
 | `extensions` | array | `[]` | Extension enable/config overrides |
 | `extensions[].enabled` | boolean | `false` for `content-compressor`; otherwise `true` | Requested extension state; enabling content compression requires restart |
 | `extensions[].config` | object | `{}` | Extension-specific config |
-| `memory.enabled` | boolean | `false` | Enable/disable the memory extension |
-| `memory.mcpKbUrl` | string | — | Gateway KB MCP Server URL |
 
 Legacy `sandboxEnabled` values remain readable for upgrades: `true` maps to `fallback`, `false` maps to `disabled`, and the field is removed the next time either UI saves `sandboxMode`.
 An explicitly present but unrecognized `sandboxMode` normalizes to fail-closed `enabled`; only a missing value receives the default `disabled`. This normalization is persisted and reported on every platform, but Windows execution still ignores the value because Windows does not support the sandbox.
 
 HogAgent and Gateway replace `hogagent.json` atomically when saving system settings. If persistence fails, the save request fails instead of reporting a sandbox mode that was not written.
 
-**Runtime effect of system settings:** Content compression is off by default. Disabling takes effect at the next idle RPC boundary after the current top-level task finishes: both retrieval tools and their model-visible definitions are removed, the hook is detached, and cached Entry IDs expire. Enabling always requires a process restart. Threshold changes apply only to an already active compressor. Both save_settings and Gateway reload_config await the same extension configuration application; failures are reported rather than acknowledged as applied. Sub-agent settings retain their existing hot-update behavior; memory and sandboxMode still require a new process/tool runtime. Both settings entry points reject non-boolean `compressorEnabled` values before persistence. WebUI initial/reconnect/settings replies use one persisted-settings snapshot; a saved enabling intent remains separate from the live tool list. Explicitly enabled existing user configurations are preserved; changing only the compression threshold never implicitly enables it.
+**Runtime effect of system settings:** Content compression is off by default. Disabling takes effect at the next idle RPC boundary after the current top-level task finishes: both retrieval tools and their model-visible definitions are removed, the hook is detached, and cached Entry IDs expire. Enabling always requires a process restart. Threshold changes apply only to an already active compressor. Both save_settings and Gateway reload_config await the same extension configuration application; failures are reported rather than acknowledged as applied. Sub-agent settings retain their existing hot-update behavior; sandboxMode still requires a new process/tool runtime. Both settings entry points reject non-boolean `compressorEnabled` values before persistence. WebUI initial/reconnect/settings replies use one persisted-settings snapshot; a saved enabling intent remains separate from the live tool list. Explicitly enabled existing user configurations are preserved; changing only the compression threshold never implicitly enables it.
 
 ### `skills_config.json`
 
@@ -312,9 +316,37 @@ Server entries select Streamable HTTP or stdio, reference credentials only throu
 
 ---
 
+## Conversation Mode Boundaries
+
+Quick is fast conversation from prior model knowledge and content already supplied in the conversation. Its actual tool and Skill catalogues are empty. It must not search for capabilities, read a referenced file/style snapshot, retrieve external data, or perform actions. A URL or path alone is not its contents. When the request needs current verification, a file, reliable tool-based computation or an action, the response briefly asks the user to switch to Standard (标准模式); it can still answer an independent knowledge-only part. It does not switch automatically or claim unavailable execution.
+
+Every Quick prompt reapplies the empty tool/Skill set and disables explicit caching, including after an idle settings or capability refresh. The main thinking level is saved only on entry and restored on exit; this does not change persisted preferences.
+
+Quick uses natural conversation and the requested output format, without automatically appending report sections, empty citations or long tool/environment explanations. Relevant uncertainty remains concise. Internal structured requests keep their schema; the top-level delivery control object remains separate from visible text.
+
+HogAgent freezes the complete workspace, supplemental and process instructions for the execution. In Gateway-managed mode only, `buildInstructionPrompt` can select a smaller workspace view for a Quick main conversation or a stateless `llm_chat`. Both keep financial compliance, style precedence, current run authority and access limits. Quick retains the text-only delivery decision and Standard handoff. Stateless calls use only the requested response format. Standard, Long Task phases, children, Work/Task conversations, locked file delivery and standalone workspaces retain full rules.
+
+The selector checks the single Gateway-managed section against the SHA-256 of the reviewed 1.4.29 template after normalizing line endings. The Quick view explicitly forbids Computer Use. Neither shortened view includes the desktop and browser execution guide. Personal text outside the section always survives. Older, edited, unknown, incomplete or ambiguous sections pass through intact. Update the selector at its Gateway source and distribute it with `node shared/sync-distributions.mjs` from the combined repository. The standalone build uses its local snapshot.
+
+The Quick mode segment, appended after those inherited layers, scopes research workflows and report defaults out of this mode. Dynamic execution, Skill, memory, visual-theme and file-path guidance is omitted. Standard/Long Task business execution retains its capability-dependent instructions. For missing input use the active Gateway task driver or project protocol when applicable. Report blockers as required for assigned Tasks. The native `[ASK_USER]` pause is available to the main conversation and Long Task planning and execution groups when their protocol allows it. Children report missing input in their handoff.
+
+A managed Standard main turn with a current `work_id`, no `task_id` and `current_run.attributes.request_kind=soft_orchestration` receives the full workspace rules and a dedicated `soft_orchestration` response scope. The model must return the requested `workflow_def` JSON alone. The builder omits dynamic execution, question and Skill guidance on this turn. This limits prompt instructions only. Tool registration and permissions are unchanged. Session attributes, history and user messages cannot activate this scope. Mode is independent of thinking depth: enabling thinking for Quick does not enable tools or research workflows.
+
+Gateway synchronizes the same semantics through its common AGENTS template and HogAgent supplemental template. Template synchronization preserves user text outside managed sections. Build/restart HogAgent for prompt-builder changes; Gateway build plus Agent reconnection refreshes the workspace templates, which are read at the next top-level prompt boundary. Mock prompt/stream tests verify instruction assembly, tool parameters and template upgrades, not live-model compliance.
+
+The 2026-11-03 prompt compression shortens workspace-customization and visual-theme explanations without changing capability gates, override rules or authorization. Skill-relative paths still resolve from SKILL.md; the HogAgent root is supplied later in the prompt. Gateway’s 1.4.7 supplement applies its financial research rules to the available workspace Skills and preserves the credential, checkpoint and audit rules. Native SYSTEM.md, standalone defaults and the final dynamic Quick boundary remain independent of that optional supplement.
+
 ## Thinking Level
 
 Quick overrides are temporary. Creating or resuming another session uses the main thinking level. Changing the main level through `set_thinking_level` or `save_settings` during Quick also updates the value restored when leaving Quick.
+
+The management configuration API validates an explicit depth when the merged provider, model or depth changes. A model-only save preserves the previous preference, and a later full settings form may echo that unchanged selection without blocking unrelated settings. New unsupported selections are rejected before persistence; see the [configuration API](configuration-api.md).
+
+`SYSTEM.md` requires internal deliberation to stay in the provider's native reasoning channel; ordinary text contains the requested answer/result and concise user-facing progress. With thinking disabled, the model must answer directly. This instruction also applies when prior assistant messages incorrectly included internal drafting. It is a model instruction, not a deterministic content filter.
+
+For OpenAI-compatible streams, `reasoning_content` / `reasoning` / `reasoning_text` are stored as `thinking` blocks and emitted separately from `content` text. Qwen's `enable_thinking` is explicit (`false` for `off`, `true` for enabled levels), including after Quick disables explicit caching. Main Harness logs under `llm-channels` record the requested level, Qwen switch, response ID and text/thinking character counts; they exclude prompts, response bodies and credentials. These logs require the updated runtime to be built and restarted; instruction-file changes take effect at the next top-level prompt snapshot.
+
+If an upstream response puts internal drafting into unmarked `content`, downstream clients cannot reliably recover the missing boundary. Do not split historical text using phrases such as “I need to” or “final answer”; retain the original evidence and use the response ID to investigate the provider/proxy. A mock stream verifies channel transport, not real-model compliance.
 
 | Level | Description | Use Case |
 |-------|-------------|----------|
@@ -348,3 +380,13 @@ Quick overrides are temporary. Creating or resuming another session uses the mai
 - [Deployment](./deployment.md)
 - [Tool System](./tools.md)
 - [Web UI Guide](./web-ui.md)
+
+## Computer and browser automation
+
+WebUI System settings and Gateway HogAgent runtime settings share `system.automation` (`enabled`, `consentVersion`, `headless`). Use the explicit enable action to accept the notice and install prerequisites. Runtime availability and installation progress are separate from saved configuration; payment authorization comes from explicit conversation context; browser readiness does not establish desktop permission. See [the automation guide](computer-automation.md).
+
+The legacy `memory` settings, `memoryEnabled` and `memoryMcpKbUrl` UI/API fields are retired. Existing JSON fields are ignored; new configuration does not register memory tools. Long-term memory uses the Gateway-provided hog-gateway-tools Skill.
+
+WebUI System settings no longer render or submit a native-memory switch or URL. `save_settings.systemConfig` rejects `memoryEnabled`, `memoryMcpKbUrl`, or `memory` before persisting any LLM/system settings, with an instruction to refresh the client. Gateway Agent runtime settings use the same retirement rule. Existing saved JSON is not rewritten on read; other preferences and credentials are preserved. A running old binary requires an upgrade/restart before its old tool registrations disappear.
+
+Standalone use requires either the Gateway Skill plus a reachable General MCP endpoint and authorized Token, or an independently configured external memory MCP service. There is no local native-memory fallback. Third-party services do not need Gateway's database schema; only clients deliberately reusing the Gateway Skill must implement its tool/API contract.

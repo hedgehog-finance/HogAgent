@@ -7,8 +7,15 @@
 import type { Model } from "./vendor/ai/base.ts";
 import type { ModelConfig } from "./utils/types.ts";
 import { normalizeContextWindow } from "./model-window.ts";
+import { getSupportedThinkingLevels } from "./vendor/ai/models.ts";
 
 export const HEDGEHOG_DEFAULT_MODEL_ID = "qwen3.8-flash";
+export const HEDGEHOG_DEFAULT_BASE_URL = "https://api.ciweiai.com/api/llm/v1";
+
+/** Use the same model conversion and capability rules as the running Harness. */
+export function getConfiguredThinkingLevels(provider: string, modelId: string) {
+  return getSupportedThinkingLevels(configModelToAgentModel({ id: modelId, name: modelId, contextWindow: 128000 }, provider, ""));
+}
 
 /** Toggle Qwen explicit-cache metadata without discarding unrelated compat fields. */
 export function withExplicitCache(model: Model<any>, enabled: boolean): Model<any> {

@@ -1,3 +1,7 @@
+import { isSessionTransitionInProgress } from "../../src/session-transition-state.ts";
+import { createPromptHandlers } from "../../src/handlers/prompt-handlers.ts";
+import { resetAllModuleState } from "../../src/agent-state.ts";
+import * as extensions from "../../src/extensions/index.ts";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   openStorage: vi.fn(),
   repairTree: vi.fn(),
+  setTargetTools: vi.fn(),
 }));
 
 vi.mock("../../src/session-storage.ts", () => ({
@@ -16,6 +21,10 @@ vi.mock("../../src/session-storage.ts", () => ({
 
 vi.mock("../../src/vendor/agent/harness/agent-harness.ts", () => ({
   AgentHarness: class MockAgentHarness {
+    tools: any[] = [];
+    readonly getTools = () => this.tools;
+    readonly getActiveTools = () => this.tools;
+    readonly setTools = vi.fn(async (tools: any[]) => { await mocks.setTargetTools(); this.tools = tools; });
     readonly abort = vi.fn().mockResolvedValue(undefined);
     readonly subscribe = vi.fn(() => vi.fn());
     readonly on = vi.fn(() => vi.fn());
@@ -28,8 +37,9 @@ vi.mock("../../src/vendor/agent/harness/agent-harness.ts", () => ({
 }));
 
 import { createSessionHandlers } from "../../src/handlers/session-handlers.ts";
+import { sessionGroups } from "../../src/session-groups.ts";
 import { RuntimeContextManager } from "../../src/runtime-context.ts";
-import { setCurrentSessionId } from "../../src/rpc.ts";
+import { enqueueCommand, registerHandler, setCurrentSessionId, unregisterHandler } from "../../src/rpc.ts";
 import { AgentToolRegistry } from "../../src/tool-registry.ts";
 import { JsonlSessionStorage } from "../../src/vendor/agent/harness/session/jsonl-storage.ts";
 import { Session } from "../../src/vendor/agent/harness/session/session.ts";
@@ -92,10 +102,184 @@ function createFixture(workspaceDir: string) {
 }
 
 describe("session transition transaction", () => {
-  afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
+  afterEach(() => { resetAllModuleState(); vi.unstubAllEnvs(); vi.restoreAllMocks(); });
   beforeEach(() => {
     mocks.openStorage.mockReset();
+    mocks.setTargetTools.mockReset().mockResolvedValue(undefined);
     mocks.repairTree.mockReset().mockResolvedValue(undefined);
+  });
+
+  it('restores ordered native process blocks and tool results across compaction without changing capture semantics', async () => {
+    const workspaceDir = join(tmpdir(), `hogagent-process-history-${randomUUID()}`);
+    const fixture = createFixture(workspaceDir);
+    mkdirSync(join(workspaceDir, '.native', 'sessions', 'default'), { recursive: true });
+    writeFileSync(join(workspaceDir, '.native', 'sessions', 'default', 'target.jsonl'), 'existing\n');
+    const storage = new InMemorySessionStorage();
+    const session = new Session(storage);
+    const call = { type: 'toolCall', id: 'call_read', name: 'read', arguments: { path: '中文.md' } };
+    const nativeParts = [{ type: 'thinking', thinking: '先核对文件' }, call,
+      { type: 'toolCall', id: 'generic', name: 'mcp_call_tool', arguments: { server: 'hogagent-cua', tool: 'type_text', arguments: { text: 'private-input' } } },
+      { type: 'toolCall', id: 'direct', name: 'mcp__hogagent_playwright__browser_type', arguments: { text: 'private-input' } },
+      { type: 'toolCall', id: 'ordinary', name: 'query', arguments: { params: { api_key: 'private-api-key' } } },
+    ];
+    await session.appendMessage({ role: 'user', content: '读取文件', timestamp: 1800000000000 });
+    const callEntry = await session.appendMessage({ role: 'assistant', content: nativeParts, stopReason: 'toolUse', timestamp: 1800000000001 } as never);
+    await session.appendMessage({ role: 'toolResult', toolCallId: 'call_read', toolName: 'read',
+      content: [{ type: 'text', text: '完整结果\n' + 'x'.repeat(800) + '\n末尾' },
+        { type: 'text', text: JSON.stringify({ access_token: 'private-token', password: 'private-"quoted-secret', title: '公开内容' }) },
+        { type: 'text', text: JSON.stringify({ body: JSON.stringify({ token: 'private-in-jsonl' }) }) },
+        { type: 'text', text: '1│{"password":"private-incomplete' }],
+      isError: false, timestamp: 1800000000002 } as never);
+    for (const [toolCallId, toolName] of [['direct', 'mcp__hogagent_playwright__browser_type'], ['generic', 'mcp_call_tool'], ['orphan', 'mcp_call_tool']]) {
+      await session.appendMessage({ role: 'toolResult', toolCallId, toolName, isError: toolCallId === 'direct',
+        content: [{ type: 'image', data: 'private-image' }, { type: 'text', text: 'private-output' }] } as never);
+    }
+    const finalEntry = await session.appendMessage({ role: 'assistant', content: [
+      { type: 'text', text: '最终答复\n{"schema_version":"1.0",' },
+      { type: 'text', text: '"type":"delivery_decision","mode":"none"}' },
+    ], stopReason: 'stop', timestamp: 1800000000003 } as never);
+    await session.appendCompaction('仅供模型使用的压缩摘要', finalEntry, 10000);
+    vi.spyOn(storage, 'getMetadata').mockResolvedValue({ ...(await storage.getMetadata()), id: 'target' });
+    vi.spyOn(JsonlSessionStorage, 'open').mockResolvedValue(storage as never);
+    const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      const handlers = createSessionHandlers(fixture.deps as never, fixture.state as never);
+      await handlers.onSwitchSession({ type: 'switch_session', session_id: 'target', read_only: true });
+      await handlers.onSwitchSession({ type: 'switch_session', session_id: 'target', read_only: true, full_history: true });
+      const events = output.mock.calls.flatMap(([line]) => { try { return [JSON.parse(String(line))]; } catch { return []; } });
+      const [display, capture] = events.filter(event => event.type === 'session_switched');
+      expect(JSON.stringify(display.messages)).not.toMatch(/private-|delivery_decision|schema_version/);
+      expect(display.messages.map((message: { role: string }) => message.role)).toEqual(['user', 'assistant', 'toolResult', 'toolResult', 'toolResult', 'toolResult', 'assistant']);
+      expect(display.messages[1]).toMatchObject({ id: callEntry, timestamp: 1800000000001,
+        parts: [{ type: 'thinking', thinking: '先核对文件' }, { ...call, status: 'running' },
+          { arguments: { server: 'hogagent-cua', tool: 'type_text' } },
+          { arguments: { server: 'hogagent-playwright', tool: 'browser_type' } },
+          { arguments: { params: { api_key: 'pr****ey' } } },
+        ] });
+      expect(display.messages[3].parts[0].output).toEqual({ status: 'error', content_types: ['image', 'text'] });
+      expect(display.messages.at(-1)).toMatchObject({ id: finalEntry, content: '最终答复', parts: [{ type: 'text', text: '最终答复' }] });
+      expect(display.messages.at(-1).artifact_control_stripped).toBe(true);
+      for (const row of [...display.messages.slice(0, -1), ...capture.messages]) expect(row).not.toHaveProperty('artifact_control_stripped');
+      expect(JSON.stringify(await session.getBranch())).toContain('private-input');
+      expect(display.messages[2].parts).toMatchObject([{ type: 'toolResult', toolCallId: 'call_read', name: 'read', status: 'completed' }]);
+      expect(JSON.stringify(display.messages[2])).toContain('末尾');
+      expect(JSON.parse(display.messages[2].parts[0].output[1].text)).toEqual({
+        access_token: 'pr****en', password: 'pr****et', title: '公开内容',
+      });
+      expect(JSON.parse(display.messages[2].parts[0].output[2].text).body).toBe('{"token":"pr****nl"}');
+      expect(display.messages[2].parts[0].output[3].text).toBe('1│{"password":"****"');
+      expect(JSON.stringify(await session.getBranch())).toContain('private-incomplete');
+      expect(capture.messages.map((message: { content: string }) => message.content)).toEqual(['读取文件', '最终答复']);
+      expect(capture.messages.every((message: { parts?: unknown }) => !message.parts)).toBe(true);
+      expect(fixture.deps.harnessRef.current).toBe(fixture.oldHarness);
+      expect(mocks.repairTree).not.toHaveBeenCalled();
+    } finally { rmSync(workspaceDir, { recursive: true, force: true }); }
+  });
+
+  it('correlates concurrent display success and failed capture of the same session through the RPC scope', async () => {
+    const workspaceDir = join(tmpdir(), `hogagent-history-rpc-${randomUUID()}`);
+    const fixture = createFixture(workspaceDir);
+    const sessionsDir = join(workspaceDir, '.native', 'sessions', 'default');
+    mkdirSync(sessionsDir, { recursive: true });
+    writeFileSync(join(sessionsDir, 'target.jsonl'), 'existing\n');
+    const storage = new InMemorySessionStorage();
+    vi.spyOn(storage, 'getMetadata').mockResolvedValue({ ...(await storage.getMetadata()), id: 'target' });
+    vi.spyOn(JsonlSessionStorage, 'open').mockResolvedValue(storage as never);
+    const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const handlers = createSessionHandlers(fixture.deps as never, fixture.state as never);
+    registerHandler('switch_session', handlers.onSwitchSession);
+    try {
+      const read = { type: 'switch_session', session_id: 'target', read_only: true } as const;
+      enqueueCommand({ ...read, request_id: 'display' });
+      enqueueCommand({ ...read, request_id: 'capture', full_history: true, after_entry_id: '99' });
+      await vi.waitFor(() => {
+        const events = output.mock.calls.flatMap(([line]) => {
+          try { return [JSON.parse(String(line))]; } catch { return []; }
+        });
+        expect(events).toContainEqual(expect.objectContaining({ type: 'session_switched', session_id: 'target', request_id: 'display' }));
+        expect(events).toContainEqual(expect.objectContaining({ type: 'session_history_error', session_id: 'target',
+          request_id: 'capture', error: expect.stringContaining('Invalid full-history cursor') }));
+      });
+      expect(fixture.deps.harnessRef.current).toBe(fixture.oldHarness);
+    } finally {
+      unregisterHandler('switch_session');
+      rmSync(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  it("pages full persisted history across compaction without switching the running session", async () => {
+    const workspaceDir = join(tmpdir(), `hogagent-memory-history-${randomUUID()}`);
+    const fixture = createFixture(workspaceDir);
+    mkdirSync(join(workspaceDir, '.native', 'sessions', 'default'), { recursive: true });
+    writeFileSync(join(workspaceDir, '.native', 'sessions', 'default', 'target.jsonl'), 'existing\n');
+    const storage = new InMemorySessionStorage();
+    const session = new Session(storage);
+    let retained = '';
+    for (let i = 0; i < 105; i++) {
+      await session.appendMessage({role:'user',content:`question ${i}`,timestamp:Date.now()});
+      const id = await session.appendMessage({role:'assistant',content:[{type:'text',text:`answer ${i}`}],stopReason:'stop',timestamp:Date.now()} as any);
+      if (i === 90) retained = id;
+    }
+    await session.appendMessage({role:'user',content:'failed question',timestamp:Date.now()});
+    await session.appendMessage({role:'assistant',content:[{type:'text',text:'failed fragment'}],stopReason:'aborted',timestamp:Date.now()} as any);
+    await session.appendCompaction('display-only compacted summary',retained,10000);
+    const taskDir = join(workspaceDir, 'tasks', 'target');
+    mkdirSync(taskDir, { recursive: true });
+    writeFileSync(join(taskDir, 'orchestration-state.json'), JSON.stringify({status:'clarification_suspended',pendingQuestion:'uncompleted clarification'}));
+    vi.spyOn(storage,'getMetadata').mockResolvedValue({...(await storage.getMetadata()),id:'target'});
+    vi.spyOn(JsonlSessionStorage,'open').mockResolvedValue(storage as any);
+    const output=vi.spyOn(process.stdout,'write').mockImplementation(()=>true);
+    try {
+      const handlers=createSessionHandlers(fixture.deps as any,fixture.state as any);
+      await handlers.onSwitchSession({type:'switch_session',session_id:'target',read_only:true,full_history:true});
+      await handlers.onSwitchSession({type:'switch_session',session_id:'target',read_only:true,full_history:true,after_entry_id:'199'});
+      const pages=output.mock.calls.flatMap(([line])=>{try{return [JSON.parse(String(line))];}catch{return [];}}).filter(e=>e.type==='session_switched');
+      expect(pages).toHaveLength(2);
+      expect(pages[0]).toMatchObject({history_complete:true,hasMore:true});
+      expect(pages[1]).toMatchObject({history_complete:true,hasMore:false});
+      const messages=pages.flatMap(p=>p.messages);
+      expect(messages).toHaveLength(212);
+      expect(messages[0].content).toBe('question 0');
+      expect(messages.at(-3).content).toBe('answer 104');
+      expect(messages.at(-1)).toMatchObject({role:'assistant',content:'',stopReason:'aborted'});
+      expect(messages.some(message=>message.content.includes('failed fragment'))).toBe(false);
+      expect(fixture.deps.harnessRef.current).toBe(fixture.oldHarness);
+      expect(fixture.oldHarness.abort).not.toHaveBeenCalled();
+      expect(mocks.repairTree).not.toHaveBeenCalled();
+    } finally {rmSync(workspaceDir,{recursive:true,force:true});}
+  });
+
+  it.each([false, true])('restores the pending question as a visible message, native question present=%s', async nativeQuestion => {
+    const workspaceDir = join(tmpdir(), `hogagent-pending-question-${randomUUID()}`);
+    const fixture = createFixture(workspaceDir);
+    mkdirSync(join(workspaceDir, '.native', 'sessions', 'default'), { recursive: true });
+    writeFileSync(join(workspaceDir, '.native', 'sessions', 'default', 'target.jsonl'), 'existing\n');
+    const taskDir = join(workspaceDir, 'tasks', 'target');
+    mkdirSync(taskDir, { recursive: true });
+    writeFileSync(join(taskDir, 'orchestration-state.json'), JSON.stringify({
+      status: 'clarification_suspended', classification: { optimizedPrompt: 'Compare evidence', complexity: 'complex', skipClarification: false, goals: [], acceptanceCriteria: [] },
+      steps: [], groups: [], completedGroupIds: [], currentGroupIdx: 0, maxIterations: 2, userClarificationAnswer: '', groupFilesMapData: {},
+      pendingQuestion: 'Which company?', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    }));
+    const storage = new InMemorySessionStorage();
+    const session = new Session(storage);
+    if (nativeQuestion) {
+      await session.appendMessage({ role: 'user', content: '## Planning Only\nPlan this task', timestamp: Date.now() });
+      await session.appendMessage({ role: 'assistant', content: [{ type: 'text', text: '[ASK_USER]\nWhich company?' }], timestamp: Date.now() } as any);
+    }
+    vi.spyOn(storage, 'getMetadata').mockResolvedValue({ ...(await storage.getMetadata()), id: 'target' });
+    vi.spyOn(JsonlSessionStorage, 'open').mockResolvedValue(storage as any);
+    const writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      await createSessionHandlers(fixture.deps as any, fixture.state as any).onSwitchSession({ type: 'switch_session', session_id: 'target', read_only: true });
+      const events = writeSpy.mock.calls.flatMap(([line]) => { try { return [JSON.parse(String(line))]; } catch { return []; } });
+      const messages = events.find(event => event.type === 'session_switched')?.messages;
+      expect(messages.filter((message: any) => message.content.includes('Which company?'))).toEqual([
+        expect.objectContaining({ role: 'assistant', type: 'message' }),
+      ]);
+      if (nativeQuestion) expect(messages.find((message: { content: string }) => message.content.includes('Which company?')).parts)
+        .toContainEqual(expect.objectContaining({ type: 'text', text: expect.stringContaining('Which company?') }));
+    } finally { rmSync(workspaceDir, { recursive: true, force: true }); }
   });
 
   it.each(['missing', 'corrupt'])("reports %s read-only history separately from active execution errors", async (failure) => {
@@ -138,7 +322,8 @@ describe("session transition transaction", () => {
     await append("user", "## Planning Only\nPlan this task");
     for (let i = 0; i < 28; i++) await append("assistant", i % 5 === 0 ? `内部步骤 ${i}` : "");
     await append("user", "## Task Execution Complete\nSummarize the result");
-    const firstAnswer = await append("assistant", '第一轮最终答复\n{"schema_version":"1.0","type":"delivery_decision","mode":"none"}');
+    const example = '第一轮最终答复\n{"files":[{"path":"old.md"}]}';
+    const firstAnswer = await append("assistant", example + '\n{"schema_version":"1.0","type":"delivery_decision","mode":"none"}');
     await append("user", "## Overall Task Objective\nAbandoned retry");
     await append("assistant", "废弃分支内容");
     await storage.setLeafId(firstAnswer);
@@ -165,11 +350,12 @@ describe("session transition transaction", () => {
       expect(messages).toBeDefined();
       const answers = messages.filter((message: any) => message.role === "assistant" && message.type === "message");
       expect(answers.map((message: any) => message.content)).toEqual([
-        ...(!compact ? ["普通答复"] : []), "第一轮最终答复", "正常追问答复", "第二轮最终答复",
+        "普通答复", example, "正常追问答复", "第二轮最终答复",
       ]);
+      expect(answers[1]).toMatchObject({ artifact_control_stripped: true, parts: [{ type: 'text', text: example }] });
       expect(messages.some((message: any) => message.content === "废弃分支内容")).toBe(false);
       for (const text of ["第二轮计划", "计划格式修正", "第二轮执行", "执行格式修正"]) {
-        expect(messages).toContainEqual({ role: "assistant", content: text, type: "thinking" });
+        expect(messages).toContainEqual(expect.objectContaining({ role: "assistant", content: text, type: "thinking" }));
       }
       expect(fixture.oldHarness.abort).not.toHaveBeenCalled();
     } finally { rmSync(workspaceDir, { recursive: true, force: true }); }
@@ -205,7 +391,7 @@ describe("session transition transaction", () => {
       await createSessionHandlers(fixture.deps as any, fixture.state as any).onSwitchSession({ type: "switch_session", session_id: "target", read_only: true });
       const events = writeSpy.mock.calls.flatMap(([line]) => { try { return [JSON.parse(String(line))]; } catch { return []; } });
       const messages = events.find(event => event.type === "session_switched")?.messages;
-      expect(messages.filter((message: any) => message.role === "user")).toEqual([
+      expect(messages.filter((message: any) => message.role === "user")).toMatchObject([
         { role: "user", content: "原始图片输入", type: "message", attachments: [mainFile] },
         { role: "user", content: "追加视频", type: "message", attachments: [queuedFile] },
         { role: "user", content: "未进入主模型的输入", type: "message", attachments: [failedFile] },
@@ -214,7 +400,7 @@ describe("session transition transaction", () => {
     } finally { rmSync(workspaceDir, { recursive: true, force: true }); }
   });
 
-  it("restores consumption before compaction and on abandoned branches without replaying their text", async () => {
+  it("restores consumption and active-branch history across compaction without replaying abandoned text", async () => {
     const workspaceDir = join(tmpdir(), `hogagent-session-usage-${randomUUID()}`);
     mkdirSync(join(workspaceDir, ".native", "sessions", "default"), { recursive: true });
     writeFileSync(join(workspaceDir, ".native", "sessions", "default", "target.jsonl"), "existing\n");
@@ -258,10 +444,34 @@ describe("session transition transaction", () => {
       expect(mocks.openStorage).not.toHaveBeenCalled();
       expect(mocks.repairTree).not.toHaveBeenCalled();
       expect(event.usageHistory.map((usage: any) => usage.totalTokens)).toEqual([105, 205, 305]);
-      expect(event.messages.map((message: any) => message.content)).toEqual(["visible text"]);
+      expect(event.messages.map((message: any) => message.content)).toEqual(["compacted text", "visible text"]);
     } finally {
       writeSpy.mockRestore();
       rmSync(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["new", "resume"])("groups Gateway sessions after a successful %s", async transition => {
+    const workspace = join(tmpdir(), `hogagent-groups-${randomUUID()}`);
+    const fixture = createFixture(workspace);
+    vi.stubEnv("HOGAGENT_GATEWAY_MANAGED", "1");
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    mocks.openStorage.mockResolvedValue({});
+    try {
+      const handlers = createSessionHandlers(fixture.deps as any, fixture.state as any);
+      if (transition === "resume") {
+        const dir = join(workspace, ".native", "sessions", "default");
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "target.jsonl"), "existing\n");
+        await handlers.onResumeSession({ type: "resume_session", session_id: "target" });
+      } else {
+        await handlers.onNewSession({ type: "new_session", session_id: "target" });
+      }
+      const { groups, membership } = sessionGroups(undefined, ["target", fixture.oldSessionId]);
+      expect(groups.map(group => group.name)).toEqual(["Hedgehog-GW"]);
+      expect(membership).toEqual({ target: groups[0]!.id });
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
     }
   });
 
@@ -314,6 +524,123 @@ describe("session transition transaction", () => {
       writeSpy.mockRestore();
       rmSync(workspaceDir, { recursive: true, force: true });
     }
+  });
+
+  it.each([false, true])("reconciles tool writes that settle after target preparation (rollback=%s)", async rollback => {
+    const workspaceDir = join(tmpdir(), `hogagent-session-tools-${randomUUID()}`);
+    const fixture = createFixture(workspaceDir);
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    mocks.openStorage.mockResolvedValue({});
+    const registry = fixture.deps.toolRegistry;
+    const base = { name: "read" } as any; const added = { name: "added" } as any;
+    registry.register(base, { source: "builtin" });
+    let oldTools = [base];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    Object.assign(fixture.oldHarness, {
+      getTools: () => oldTools, getActiveTools: () => oldTools,
+      setTools: async (tools: any[]) => { await gate; if (rollback) throw new Error("failed write"); oldTools = tools; },
+    });
+    const queued = vi.spyOn(registry, "withStableTools");
+    try {
+      const registration = registry.registerOnHarness(fixture.oldHarness as any, [added], { source: "extension" });
+      const outcome = registration.catch(error => error);
+      await Promise.resolve();
+      const transition = createSessionHandlers(fixture.deps as any, fixture.state as any)
+        .onNewSession({ type: "new_session", session_id: "session-new" });
+      await vi.waitFor(() => expect(queued).toHaveBeenCalledTimes(2));
+      expect(fixture.deps.harnessRef.current).toBe(fixture.oldHarness);
+      release(); await outcome; await transition;
+      expect((fixture.deps.harnessRef.current as any).getTools()).toEqual(rollback ? [base] : [base, added]);
+      expect(registry.snapshotTopLevel()).toEqual(rollback ? [base] : [base, added]);
+    } finally { release(); rmSync(workspaceDir, { recursive: true, force: true }); }
+  });
+
+  it("allows aborting tools and replacement hooks to register without holding the publication lock", async () => {
+    const workspaceDir = join(tmpdir(), `hogagent-session-hook-tools-${randomUUID()}`);
+    const fixture = createFixture(workspaceDir);
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    mocks.openStorage.mockResolvedValue({});
+    const registry = fixture.deps.toolRegistry;
+    let tools: any[] = [];
+    Object.assign(fixture.oldHarness, {
+      getTools: () => tools, getActiveTools: () => tools,
+      setTools: async (next: any[]) => { tools = next; },
+    });
+    const register = (name: string) => registry.registerOnHarness(
+      () => fixture.deps.harnessRef.current as any, [{ name } as any], { source: "extension" },
+    );
+    fixture.oldHarness.abort.mockImplementationOnce(() => register("before_publication"));
+    vi.spyOn(extensions, "notifyHarnessReplaced").mockImplementationOnce(() => register("after_publication"));
+    try {
+      await createSessionHandlers(fixture.deps as any, fixture.state as any)
+        .onNewSession({ type: "new_session", session_id: "session-new" });
+      expect((fixture.deps.harnessRef.current as any).getTools().map((tool: any) => tool.name))
+        .toEqual(["before_publication", "after_publication"]);
+    } finally { rmSync(workspaceDir, { recursive: true, force: true }); }
+  });
+
+  it("keeps the old session published when target tool reconciliation fails", async () => {
+    const workspaceDir = join(tmpdir(), `hogagent-session-tools-fail-${randomUUID()}`);
+    const fixture = createFixture(workspaceDir);
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    mocks.openStorage.mockResolvedValue({});
+    mocks.setTargetTools.mockRejectedValueOnce(new Error("target storage unavailable"));
+    try {
+      await expect(createSessionHandlers(fixture.deps as any, fixture.state as any)
+        .onNewSession({ type: "new_session", session_id: "session-new" })).rejects.toThrow("target storage unavailable");
+      expect(fixture.deps.harnessRef.current).toBe(fixture.oldHarness);
+      expect(fixture.oldLogger.close).not.toHaveBeenCalled();
+      expect(fixture.oldUnsubscribe).not.toHaveBeenCalled();
+      expect(fixture.runtimeContext.getSnapshot().session?.session_id).toBe(fixture.oldSessionId);
+    } finally { rmSync(workspaceDir, { recursive: true, force: true }); }
+  });
+
+  it.each(["new", "resume", "switch", "fast-resume"] as const)("waits for old cancellation callbacks before %s publication", async kind => {
+    const workspaceDir = join(tmpdir(), `hogagent-session-abort-${randomUUID()}`);
+    const fixture = createFixture(workspaceDir);
+    const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const sessionsDir = join(workspaceDir, ".native", "sessions", "default");
+    mkdirSync(sessionsDir, { recursive: true });
+    if (kind === "resume" || kind === "switch") writeFileSync(join(sessionsDir, "session-new.jsonl"), "existing\n");
+    mocks.openStorage.mockResolvedValue(new InMemorySessionStorage({ metadata: { id: "session-new", createdAt: new Date().toISOString() } }));
+    const scopedTool = { name: "old_session_tool" } as any;
+    fixture.deps.toolRegistry.register(scopedTool, { source: "extension" });
+    let tools = [scopedTool];
+    Object.assign(fixture.oldHarness, { getTools: () => tools, getActiveTools: () => tools,
+      setTools: async (next: any[]) => { tools = next; } });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const observed: string[] = [];
+    vi.spyOn(extensions, "notifyAgentAbort").mockImplementationOnce(async () => {
+      await gate;
+      observed.push(fixture.deps.config.sessionId);
+      await fixture.deps.toolRegistry.unregisterFromHarness(() => fixture.deps.harnessRef.current as any, [scopedTool.name]);
+      observed.push("cleanup-tools");
+      // Failure still completes the cancellation boundary and permits publication.
+      if (kind === "resume") throw new Error("cleanup hook failed after removing its tool");
+    });
+    const replaced = vi.spyOn(extensions, "notifyHarnessReplaced").mockResolvedValue(undefined);
+    const abort = createPromptHandlers(fixture.deps as any, fixture.state as any).onAbort();
+    const handlers = createSessionHandlers(fixture.deps as any, fixture.state as any);
+    const transition = kind === "new" ? handlers.onNewSession({ type: "new_session", session_id: "session-new" })
+      : kind === "switch" ? handlers.onSwitchSession({ type: "switch_session", session_id: "session-new" })
+      : handlers.onResumeSession({ type: "resume_session", session_id: kind === "resume" ? "session-new" : fixture.oldSessionId,
+          session_context: { schema_version: "1.0", attributes: { tenant: "new" } } });
+    try {
+      await vi.waitFor(() => expect(isSessionTransitionInProgress()).toBe(true));
+      expect(fixture.deps.harnessRef.current).toBe(fixture.oldHarness);
+      expect(fixture.deps.config.sessionId).toBe(fixture.oldSessionId);
+      expect(fixture.runtimeContext.getSnapshot().session?.attributes).toEqual({ tenant: "old" });
+      expect(replaced).not.toHaveBeenCalled();
+    } finally { release(); await abort; await transition; rmSync(workspaceDir, { recursive: true, force: true }); }
+    expect(observed).toEqual([fixture.oldSessionId, "cleanup-tools"]);
+    expect((fixture.deps.harnessRef.current as any).getTools()).toEqual([]);
+    expect(isSessionTransitionInProgress()).toBe(false);
+    const events = write.mock.calls.map(([line]) => JSON.parse(String(line)));
+    const completion = events.findIndex(event => event.type === "abort_completed");
+    expect(events[completion].session_id).toBe(fixture.oldSessionId);
+    expect(completion).toBeLessThan(events.findIndex(event => ["session_created", "session_switched", "ready"].includes(event.type)));
   });
 
   it("publishes a prepared new session as one committed tuple", async () => {

@@ -1,4 +1,8 @@
+import { normalizeChatMessageParts, type ChatMessagePart } from "../protocol/chat-message.ts";
+import { normalizeTokenUsage } from "../utils/token-usage.ts";
 import { getMediaMessages, isMediaMessage, mediaOwner } from "../media/context.ts";
+import { getAutomationRuntime } from '../automation/runtime.ts';
+import { registerAutomationToolGuard } from '../automation/tool-guard.ts';
 import type { MediaAttachment } from "../media/media-input.ts";
 import { deliveryReceiptsFromEntries } from "../artifacts/file-delivery.ts";
 /**
@@ -13,7 +17,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { AgentHarness } from "../vendor/agent/harness/agent-harness.ts";
 import type { AgentHarnessOptions } from "../vendor/agent/harness/types.ts";
-import { Session, buildSessionContext } from "../vendor/agent/harness/session/session.ts";
+import { Session } from "../vendor/agent/harness/session/session.ts";
 import { JsonlSessionStorage } from "../vendor/agent/harness/session/jsonl-storage.ts";
 import type { Skill } from "../vendor/agent/harness/types.ts";
 import type { Model } from "../vendor/ai/base.ts";
@@ -24,15 +28,17 @@ import { createLogger } from "../utils/logger.ts";
 import { getSessionsDir, isConversationMode, readModeMetadata, writeModeMetadata } from "../config.ts";
 import { createActivityLogger, type ActivityLogger } from "../utils/activity-logger.ts";
 import { ensureDir } from "../utils/ensure-dir.ts";
+import { isSafeSessionId } from "../utils/session-id.ts";
+import { editSessionGroup, groupGatewaySession, sessionGroups } from "../session-groups.ts";
 import { openOrCreateSessionStorage, repairSessionTree } from "../session-storage.ts";
-import { subscribeToHarnessEvents } from "../harness-events.ts";
+import { automationResultSummary, automationToolIdentity, redactSensitiveData, subscribeToHarnessEvents } from "../harness-events.ts";
 import { buildSystemPrompt } from "../system-prompt.ts";
-import { clearPendingOrchestration, hasIncompleteOrchestration } from "../long-task-orchestrator.ts";
+import { clearPendingOrchestration, hasIncompleteOrchestration, readOrchestrationState } from "../long-task-orchestrator.ts";
 import { getDeliveryManager, notifyHarnessReplaced } from "../extensions/index.ts";
 import { registerLlmMetadataHook, registerMainLlmContextThrottle } from "../llm-metadata-hook.ts";
 import { stripDeliveryDecision } from "../protocol/agent-result-schema.ts";
 import { parseSessionRuntimeContextInput, type SessionRuntimeContextInput } from "../runtime-context.ts";
-import { beginSessionTransition, endSessionTransition } from "../session-transition-state.ts";
+import { withSessionTransition } from "../session-transition-state.ts";
 import {
   type HandlerDeps,
   type HandlerMutableState,
@@ -42,11 +48,34 @@ import {
 } from "./types.ts";
 
 const log = createLogger("core");
-const SESSION_ID_SAFE_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+export { isSafeSessionId };
 
-/** Session IDs become filenames and task-directory segments. */
-export function isSafeSessionId(value: unknown): value is string {
-  return typeof value === "string" && SESSION_ID_SAFE_RE.test(value);
+// Only the persisted branch knows which generic MCP calls targeted automation.
+// Apply the live disclosure policy before sending display history to any client.
+function displayParts(message: unknown, calls: Map<string, boolean>, visibleText = ''): ChatMessagePart[] {
+  let remaining = visibleText.length;
+  return normalizeChatMessageParts(message).flatMap((part): ChatMessagePart[] => {
+    if (part.type === 'text') {
+      // The trailing delivery decision can span multiple native text blocks.
+      const text = part.text.slice(0, remaining).replace(/\nhogagent-media-control:[0-9a-f-]{36}/g, '');
+      remaining = Math.max(0, remaining - part.text.length);
+      return text ? [{ type: 'text', text }] : [];
+    }
+    if (part.type === 'toolCall') {
+      const automation = automationToolIdentity(part.name, part.arguments);
+      if (part.id) calls.set(part.id, !!automation);
+      return [{ ...part, arguments: automation ?? redactSensitiveData(part.arguments) }];
+    }
+    if (part.type === 'toolResult') {
+      const known = part.toolCallId ? calls.get(part.toolCallId) : undefined;
+      const hidden = known || automationToolIdentity(part.name ?? '')
+        || (known === undefined && (!part.name || part.name === 'mcp_call_tool'));
+      const output = hidden ? automationResultSummary({ content: part.output }, part.isError ? 'error' : 'completed')
+        : redactSensitiveData(part.output);
+      return [{ ...part, output }];
+    }
+    return [part];
+  });
 }
 
 export function createSessionHandlers(deps: HandlerDeps, state: HandlerMutableState) {
@@ -112,6 +141,7 @@ export function createSessionHandlers(deps: HandlerDeps, state: HandlerMutableSt
       // These hooks read mutable tracking/config only when a request begins, so
       // registering them during preparation does not expose the target early.
       registerLlmMetadataHook(harness, deps.llmTracking);
+      registerAutomationToolGuard(harness);
       registerMainLlmContextThrottle(harness);
     } catch (error) {
       unsubscribe?.();
@@ -128,48 +158,56 @@ export function createSessionHandlers(deps: HandlerDeps, state: HandlerMutableSt
     mode: ConversationMode | null,
     lockSessionName: boolean,
   ): Promise<void> {
-    // All fallible target I/O and construction has completed. From this point,
-    // no await occurs between runtime/config/ref publication steps.
-    beginSessionTransition();
+    // Reconcile the prepared snapshot and publish under the tool-write queue.
+    // Extension callbacks run after releasing it because they may register tools.
+    let published = false;
     try {
-      deps.activityLoggerRef.current.close();
-      if (state.unsubscribe) state.unsubscribe();
-      try {
-        await harnessRef.current.abort();
-      } catch {
-        // Ignore abort failures (Harness may already be idle).
-      }
+      await withSessionTransition(async () => {
+        // Abort may wait for an executing extension tool that itself registers tools.
+        // Never hold the registry queue while waiting for that tool to unwind.
+        try { await harnessRef.current.abort(); } catch { /* Harness may already be idle. */ }
+        await toolRegistry.withStableTools(async () => {
+          const tools = toolRegistry.snapshotTopLevel();
+          await prepared.harness.setTools(tools, tools.map(tool => tool.name));
+          getAutomationRuntime()?.resetSession();
+          deps.activityLoggerRef.current.close();
+          if (state.unsubscribe) state.unsubscribe();
+          deps.runtimeContext.bindSession(
+            prepared.sessionId,
+            prepared.sessionTaskDir,
+            suppliedSessionContext,
+          );
+          config.sessionId = prepared.sessionId;
+          config.sessionTaskDir = prepared.sessionTaskDir;
+          config.projectId = undefined;
+          config.projectDir = undefined;
+          setCurrentSessionId(prepared.sessionId);
+          harnessRef.current = prepared.harness;
+          deps.sessionRef.current = prepared.session;
+          deps.activityLoggerRef.current = prepared.activityLogger;
+          state.unsubscribe = prepared.unsubscribe;
+          harnessSessionId = prepared.sessionId;
+          harnessLoadedSessionId = prepared.sessionId;
+          deps.llmTracking.sessionId = prepared.sessionId;
+          deps.currentModeRef.value = mode;
 
-      deps.runtimeContext.bindSession(
-        prepared.sessionId,
-        prepared.sessionTaskDir,
-        suppliedSessionContext,
-      );
-      config.sessionId = prepared.sessionId;
-      config.sessionTaskDir = prepared.sessionTaskDir;
-      config.projectId = undefined;
-      config.projectDir = undefined;
-      setCurrentSessionId(prepared.sessionId);
-      harnessRef.current = prepared.harness;
-      deps.sessionRef.current = prepared.session;
-      deps.activityLoggerRef.current = prepared.activityLogger;
-      state.unsubscribe = prepared.unsubscribe;
-      harnessSessionId = prepared.sessionId;
-      harnessLoadedSessionId = prepared.sessionId;
-      deps.llmTracking.sessionId = prepared.sessionId;
-      deps.currentModeRef.value = mode;
+          state.switchedSession = false;
+          state.sessionNameSaved = lockSessionName;
+          state.quickThinkingOverride = false;
+          state.savedThinkingLevel = null;
+          resetSessionState();
+          published = true;
+        });
 
-      state.switchedSession = false;
-      state.sessionNameSaved = lockSessionName;
-      state.quickThinkingOverride = false;
-      state.savedThinkingLevel = null;
-      resetSessionState();
-
-      // Extension notifications are failure-isolated internally and observe the
-      // fully committed Harness/runtime/config tuple.
-      await notifyHarnessReplaced(prepared.harness);
+        // Extension notifications are failure-isolated internally and observe the
+        // fully committed Harness/runtime/config tuple.
+        await notifyHarnessReplaced(prepared.harness);
+      });
     } finally {
-      endSessionTransition();
+      if (!published) {
+        prepared.unsubscribe();
+        prepared.activityLogger.close();
+      }
     }
   }
 
@@ -263,6 +301,7 @@ export function createSessionHandlers(deps: HandlerDeps, state: HandlerMutableSt
 
     // Phase 2 — retire the old Harness and publish the prepared target.
     await commitSessionTransition(prepared, suppliedSessionContext, null, false);
+    groupGatewaySession(config.user, newSessionId);
     log.info("New session created", { sessionId: newSessionId });
     // A new session has no historical-file boundary for automatic delivery.
     getDeliveryManager()?.setAutoDeliveryModifiedAfter(null);
@@ -317,23 +356,25 @@ export function createSessionHandlers(deps: HandlerDeps, state: HandlerMutableSt
     // Writable display switches invalidate harnessLoadedSessionId; read-only views do not.
     if (sessionId === harnessSessionId && sessionId === harnessLoadedSessionId) {
       log.info("Resume session skipped — already active", { sessionId });
-      state.switchedSession = false;
-      // Bug 8 fix: Recalculate taskDir using sessionId instead of relying on config.sessionTaskDir
-      // (switch_session(read_only=false) may have updated config.sessionTaskDir to a different session)
-      const correctTaskDir = join(config.workspaceDir, "tasks", sessionId);
-      deps.runtimeContext.bindSession(sessionId, correctTaskDir, suppliedSessionContext);
-      const hasIncomplete = hasIncompleteOrchestration(correctTaskDir);
-      const modeMeta = readModeMetadata(correctTaskDir);
-      deps.currentModeRef.value = requestedMode ?? modeMeta?.mode ?? null;
-      state.sessionNameSaved = true;
-      emitEvent({
-        type: "ready",
-        session_id: sessionId,
-        _resumed: true,
-        has_incomplete_orchestration: hasIncomplete,
-        capabilities: deps.getCapabilitiesFn(),
-        mode: deps.currentModeRef.value,
-      });
+      await withSessionTransition(() => toolRegistry.withStableTools(async () => {
+        state.switchedSession = false;
+        // Bug 8 fix: Recalculate taskDir using sessionId instead of relying on config.sessionTaskDir
+        // (switch_session(read_only=false) may have updated config.sessionTaskDir to a different session)
+        const correctTaskDir = join(config.workspaceDir, "tasks", sessionId);
+        deps.runtimeContext.bindSession(sessionId, correctTaskDir, suppliedSessionContext);
+        const hasIncomplete = hasIncompleteOrchestration(correctTaskDir);
+        const modeMeta = readModeMetadata(correctTaskDir);
+        deps.currentModeRef.value = requestedMode ?? modeMeta?.mode ?? null;
+        state.sessionNameSaved = true;
+        emitEvent({
+          type: "ready",
+          session_id: sessionId,
+          _resumed: true,
+          has_incomplete_orchestration: hasIncomplete,
+          capabilities: deps.getCapabilitiesFn(),
+          mode: deps.currentModeRef.value,
+        });
+      }));
       return;
     }
     const sessionsDir = getSessionsDir(config.user);
@@ -377,6 +418,7 @@ export function createSessionHandlers(deps: HandlerDeps, state: HandlerMutableSt
 
     log.info("Resuming session", { sessionId });
     await commitSessionTransition(prepared, suppliedSessionContext, restoredMode, true);
+    groupGatewaySession(config.user, sessionId);
     // Only files written from this successful writable restoration onward may
     // be picked up by the automatic-delivery fallback.
     getDeliveryManager()?.setAutoDeliveryModifiedAfter(Date.now());
@@ -393,15 +435,21 @@ export function createSessionHandlers(deps: HandlerDeps, state: HandlerMutableSt
 
   // ─── onListSessions ───────────────────────────────────────────────────
 
-  function onListSessions(): void {
+  async function onSessionGroup(command: RpcCommand): Promise<void> {
+    try {
+      await editSessionGroup(config.user, config.sessionId, command);
+      onListSessions(command.request_id);
+    } catch (error) {
+      emitEvent({ type: "session_group_error", request_id: command.request_id,
+        reason: error instanceof Error && error.message === "invalid_name" ? "invalid_name" : "save_failed" });
+    }
+  }
+
+  function onListSessions(requestId?: unknown): void {
     const sessionsDir = getSessionsDir(config.user);
     const sessions: Array<{ id: string; title?: string; createdAt: string; messageCount: number }> = [];
-    if (!existsSync(sessionsDir)) {
-      emitEvent({ type: "session_list", sessions, current_session_id: config.sessionId });
-      return;
-    }
     try {
-      const files = readdirSync(sessionsDir).filter((f) => f.endsWith(".jsonl")).sort();
+      const files = existsSync(sessionsDir) ? readdirSync(sessionsDir).filter((f) => f.endsWith(".jsonl")).sort() : [];
       for (const file of files) {
         try {
           const sessionIdFromName = file.replace(/\.jsonl$/, "");
@@ -490,7 +538,8 @@ export function createSessionHandlers(deps: HandlerDeps, state: HandlerMutableSt
       log.error("Failed to list sessions", { error: String(err) });
     }
     log.info("Session list result", { totalFiles: sessions.length, currentSessionId: config.sessionId, sessionIds: sessions.map(s => s.id.slice(0, 8)) });
-    emitEvent({ type: "session_list", sessions, current_session_id: config.sessionId });
+    emitEvent({ type: "session_list", sessions, current_session_id: config.sessionId, request_id: requestId,
+      ...sessionGroups(config.user, [config.sessionId, ...sessions.map(s => s.id)]) });
   }
 
   // ─── onSwitchSession ─────────────────────────────────────────────────
@@ -529,10 +578,12 @@ export function createSessionHandlers(deps: HandlerDeps, state: HandlerMutableSt
       // 2. Validate and repair session tree integrity
       if (!readOnly) await repairSessionTree(storage, sessionId);
 
-      // 3. Use Session class for compaction-aware message extraction
+      // 3. Read the complete active branch, including entries before compaction.
       const switchSession = new Session(storage);
       const branch = await switchSession.getBranch();
-      const context = buildSessionContext(branch);
+      const fullHistory = readOnly && command.full_history === true;
+      const context = { messages: branch.flatMap(entry => entry.type === 'message' ? [entry.message] : []) };
+      const messageEntries = new Map(branch.flatMap(entry => entry.type === 'message' ? [[entry.message, entry] as const] : []));
       // Classify the complete active branch before compaction or empty/tool-only
       // messages are filtered. A cumulative count cannot locate interleaved final
       // answers, follow-ups, or messages retained after compaction.
@@ -551,9 +602,10 @@ export function createSessionHandlers(deps: HandlerDeps, state: HandlerMutableSt
         }
       }
 
-      // Display uses the compacted active context. Consumption includes all persisted
+      // Display reads the complete persisted branch; model compaction must not erase process history.
+      // Consumption includes all persisted
       // assistant calls, including compacted history and abandoned retry branches.
-      const messages: Array<{ role: string; content: string; type: string; attachments?: MediaAttachment[] }> = [];
+      const messages: Array<{ role: string; content: string; type: string; stopReason?: string; attachments?: MediaAttachment[]; parts?: ChatMessagePart[]; id?: string; timestamp?: number | string; artifact_control_stripped?: true }> = [];
       const usageHistory: Array<{ input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number; cost: number }> = [];
       const persistedEntries = await switchSession.getEntries();
       const deliveryFiles = deliveryReceiptsFromEntries(persistedEntries, sessionId);
@@ -562,11 +614,7 @@ export function createSessionHandlers(deps: HandlerDeps, state: HandlerMutableSt
         const u = entry.message.usage;
         if (!u) continue;
         usageHistory.push({
-          input: u.input || 0,
-          output: u.output || 0,
-          cacheRead: u.cacheRead || 0,
-          cacheWrite: u.cacheWrite || 0,
-          totalTokens: u.totalTokens || 0,
+          ...normalizeTokenUsage(u),
           cost: u.cost?.total || 0,
         });
       }
@@ -587,9 +635,27 @@ export function createSessionHandlers(deps: HandlerDeps, state: HandlerMutableSt
       };
       // Media retained across compaction owns its original input, never a later user message.
       for (const record of standalone) if (!getMediaMessages(context.messages).some(item => item.details?.id === record.details?.id)) renderStandalone(record);
+      const automationCalls = new Map<string, boolean>();
       for (const msg of context.messages) {
         if (isMediaMessage(msg)) { renderStandalone(mediaById.get(msg.details?.id) ?? msg); continue; }
-        const role = (msg as any).role;
+        const role = msg.role;
+        if (role === 'user') automationCalls.clear();
+        const entry = messageEntries.get(msg);
+        const nativeTime = (msg as { timestamp?: number | string }).timestamp;
+        const identity = { ...(entry ? { id: entry.id } : {}), ...(nativeTime !== undefined ? { timestamp: nativeTime } : {}) };
+        if (!fullHistory && role === "toolResult") {
+          messages.push({ role, content: "", type: "message", parts: displayParts(msg, automationCalls), ...identity });
+          continue;
+        }
+        if (fullHistory && role === 'assistant') {
+          if (['error','aborted'].includes((msg as any).stopReason)) {
+            // Preserve only the terminal boundary so capture can discard earlier
+            // fragments of this turn; never expose its error/partial text.
+            if (!thinkingMessages.has(msg)) messages.push({ role, content: '', type: 'message', stopReason: (msg as any).stopReason });
+            continue;
+          }
+          if ((msg as any).content?.some?.((block: any) => block.type === 'toolCall')) continue;
+        }
         if (role === "user" || role === "assistant") {
           const text = messageText(msg as any);
           const attached = role === "user" ? mediaRecords.filter(record => owners.get(record) === msg) : [];
@@ -601,15 +667,36 @@ export function createSessionHandlers(deps: HandlerDeps, state: HandlerMutableSt
             if (!firstUserMessage && text.length >= 2) firstUserMessage = text.slice(0, 30);
           }
           const visibleText = role === "assistant" ? stripDeliveryDecision(text) : attached.find(record => record.details?.text !== undefined)?.details?.text ?? text;
-          if (role !== "assistant" || visibleText.trim()) {
-            messages.push({ role, content: visibleText.replace(/\nhogagent-media-control:[0-9a-f-]{36}/g, ""), type: thinkingMessages.has(msg) ? "thinking" : "message", ...(role === "user" && pendingMedia.length ? { attachments: pendingMedia } : {}) });
+          const parts = !fullHistory && role === "assistant" ? displayParts(msg, automationCalls, visibleText) : undefined;
+          if (role !== "assistant" || visibleText.trim() || parts?.length || msg.stopReason === 'aborted' || msg.stopReason === 'error') {
+            messages.push({ role, content: visibleText.replace(/\nhogagent-media-control:[0-9a-f-]{36}/g, ""),
+              type: thinkingMessages.has(msg) ? "thinking" : "message", ...(!fullHistory ? identity : {}),
+              ...(!fullHistory && role === "assistant" && visibleText !== text ? { artifact_control_stripped: true } : {}),
+              ...(parts?.length ? { parts } : {}), ...(role === 'assistant' ? { stopReason: msg.stopReason } : {}),
+              ...(role === "user" && pendingMedia.length ? { attachments: pendingMedia } : {}) });
           }
         }
       }
 
+      // Full-history reads are paged from the persisted branch, never the compaction summary.
+      // Display preserves the native branch and stable entry identities.
+      const historyStart = command.after_entry_id === undefined ? 0 : Number(command.after_entry_id) + 1;
+      if (fullHistory && (!Number.isSafeInteger(historyStart) || historyStart < 0 || historyStart > messages.length)) throw new Error('Invalid full-history cursor');
+
       // 4. Read mode metadata early (needed for both title and message type marking)
       const targetTaskDir = join(config.workspaceDir, "tasks", sessionId);
       const modeMeta = readModeMetadata(targetTaskDir);
+      // Pre-planning questions are emitted without a main-model turn. Restore
+      // their durable text; group questions already in history become visible chat.
+      try {
+        const checkpoint = readOrchestrationState(targetTaskDir);
+        const question = checkpoint?.pendingQuestion;
+        if (!fullHistory && checkpoint?.status === 'clarification_suspended' && typeof question === 'string' && question.trim()) {
+          const existing = [...messages].reverse().find(message => message.role === 'assistant' && message.content.includes(question));
+          if (existing) existing.type = 'message';
+          else messages.push({ role: 'assistant', content: question, type: 'message' });
+        }
+      } catch { /* Corrupt execution state must not prevent reading native history. */ }
 
       // 4b. Replace optimized user messages with original inputs (long_task only)
       // Audit LLM rewrites user prompts via classifyIntent → optimizedPrompt stored in JSONL.
@@ -642,22 +729,24 @@ export function createSessionHandlers(deps: HandlerDeps, state: HandlerMutableSt
 
       // 6. Update current session ID and set read-only mode (skip in read_only mode)
       if (!readOnly) {
-        config.sessionId = sessionId;
-        setCurrentSessionId(sessionId);
-        config.sessionTaskDir = join(config.workspaceDir, "tasks", sessionId);
-        config.projectId = undefined;
-        config.projectDir = undefined;
-        deps.runtimeContext.bindSession(sessionId, config.sessionTaskDir);
-        // POOL-007 fix: Clean up module-level state from old session on session switch to prevent cross-session pollution
-        resetAllModuleState();
-        clearPendingOrchestration();
-        // NOTE: the target session's orchestration-state.json is intentionally preserved
-        // (previously deleted as "Bug 4 fix") — resume_session reports
-        // has_incomplete_orchestration so an unfinished orchestration stays resumable.
-        // Auto-resume only happens on the next prompt via processLongTaskMessage.
-        state.switchedSession = true;
-        // Writable display switches require an explicit resume to rebuild the Harness.
-        harnessLoadedSessionId = sessionId;
+        await withSessionTransition(() => toolRegistry.withStableTools(async () => {
+          config.sessionId = sessionId;
+          setCurrentSessionId(sessionId);
+          config.sessionTaskDir = join(config.workspaceDir, "tasks", sessionId);
+          config.projectId = undefined;
+          config.projectDir = undefined;
+          deps.runtimeContext.bindSession(sessionId, config.sessionTaskDir);
+          // POOL-007 fix: Clean up module-level state from old session on session switch to prevent cross-session pollution
+          resetAllModuleState();
+          clearPendingOrchestration();
+          // NOTE: the target session's orchestration-state.json is intentionally preserved
+          // (previously deleted as "Bug 4 fix") — resume_session reports
+          // has_incomplete_orchestration so an unfinished orchestration stays resumable.
+          // Auto-resume only happens on the next prompt via processLongTaskMessage.
+          state.switchedSession = true;
+          // Writable display switches require an explicit resume to rebuild the Harness.
+          harnessLoadedSessionId = sessionId;
+        }));
       }
 
       // Delivery is an event/task-history fact, not a filename convention.
@@ -697,7 +786,8 @@ export function createSessionHandlers(deps: HandlerDeps, state: HandlerMutableSt
       emitEvent({
         type: "session_switched",
         session_id: sessionId,
-        messages,
+        messages: fullHistory ? messages.slice(historyStart, historyStart + 200).map((message, index) => ({...message, id: String(historyStart + index)})) : messages,
+        ...(fullHistory ? { history_complete: true, hasMore: historyStart + 200 < messages.length } : {}),
         title,
         mode: modeMeta?.mode || null,
         files: deliveryFiles,
@@ -740,5 +830,5 @@ export function createSessionHandlers(deps: HandlerDeps, state: HandlerMutableSt
     }
   };
 
-  return { onNewSession, onResumeSession, onListSessions, onSwitchSession };
+  return { onNewSession, onResumeSession, onListSessions, onSessionGroup, onSwitchSession };
 }

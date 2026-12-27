@@ -8,11 +8,10 @@
 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { discoverExtensions, isExtensionEnabled } from "../config.ts";
+import { discoverExtensions, isExtensionEnabled, DEFAULT_COMPRESS_THRESHOLD, DEFAULT_SUBAGENT_TURNS } from "../config.ts";
 import { ContentCompressorExtension } from "./content-compressor/index.ts";
 import { SubAgentExtension } from "./sub-agent/index.ts";
 import { DeliveryManagerExtension } from "./delivery-manager/index.ts";
-import { MemoryExtension } from "./memory/index.ts";
 import { ArtifactManifestExtension } from "./artifact-manifest/index.ts";
 import { ExternalMcpExtension } from "./external-mcp/index.ts";
 import { createLogger } from "../utils/logger.ts";
@@ -69,14 +68,18 @@ export async function notifyBeforeAgentEnd(): Promise<boolean> {
 
 /** Notify extensions that the active Agent run is being aborted. */
 export async function notifyAgentAbort(): Promise<void> {
-  await Promise.all(loadedExtensions.flatMap((ext) => {
-    if (!ext.onAgentAbort) return [];
-    return [ext.onAgentAbort().catch((error) => {
+  await Promise.all(loadedExtensions.map(async (ext) => {
+    if (!ext.onAgentAbort) return;
+    try {
+      // External JS hooks can throw synchronously, before returning a Promise.
+      // Isolate each invocation so all remaining hooks still run and settle.
+      await ext.onAgentAbort();
+    } catch (error) {
       log.warn("Extension abort hook failed", {
         name: ext.name,
         error: error instanceof Error ? error.message : String(error),
       });
-    })];
+    }
   }));
 }
 
@@ -92,7 +95,6 @@ function getBuiltinExtensions(): IExtension[] {
     new SubAgentExtension(),
     new ArtifactManifestExtension(),
     new DeliveryManagerExtension(),
-    new MemoryExtension(),
     new ExternalMcpExtension(),
   ];
 }
@@ -232,7 +234,11 @@ export async function notifyExtensionConfigChanged(name: string, enabled: boolea
 export async function applyExtensionConfigUpdates(extensionConfigs: ExtensionConfig[]): Promise<void> {
   for (const ext of loadedExtensions) {
     const entry = extensionConfigs.find((candidate) => candidate.name === ext.name);
-    await notifyExtensionConfigChanged(ext.name, isExtensionEnabled(ext.name, extensionConfigs), entry?.config);
+    // This is a complete snapshot. Hot updates must also restore removed overrides.
+    let config = entry?.config;
+    if (ext.name === "content-compressor") config = { textThreshold: DEFAULT_COMPRESS_THRESHOLD, ...config };
+    if (ext.name === "sub-agent") config = { maxTurns: DEFAULT_SUBAGENT_TURNS, ...config };
+    await notifyExtensionConfigChanged(ext.name, isExtensionEnabled(ext.name, extensionConfigs), config);
   }
 }
 

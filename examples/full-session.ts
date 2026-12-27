@@ -155,7 +155,7 @@ async function main(): Promise<void> {
   // ── Step 6: Conduct conversation ──────────────────────────────────────────
   step("Send prompt for conversation");
 
-  const q1 = "请介绍一下什么是量化投资策略，简要说明主要类型。";
+  const q1 = "请简要介绍几种常见的排序算法，包括归并排序。";
   info(`User: ${q1}`);
   const firstResponse = collectStreamedResponse(client);
   await client.prompt(q1);
@@ -164,7 +164,7 @@ async function main(): Promise<void> {
 
   // An idle conversation starts its next turn with prompt.
   await sleep(300);
-  const q2 = "其中均值回归策略的核心逻辑是什么？";
+  const q2 = "其中归并排序的核心逻辑是什么？";
   info(`Follow-up: ${q2}`);
   const nextResponse = collectStreamedResponse(client);
   const nextStarted = client.once("agent_start", 5000);
@@ -200,7 +200,7 @@ async function main(): Promise<void> {
   step("Demonstrate abort command (stop ongoing generation mid-stream)");
   info("Send a long prompt first, then immediately abort");
 
-  await client.prompt("请列举A股历史上所有重要的政策事件，并详细分析每个事件的市场影响……");
+  await client.prompt("请详细比较十种排序算法，分别给出示例代码、复杂度分析和适用场景。");
   // Brief wait (ensure generation has started)
   await sleep(800);
   await client.abort();
